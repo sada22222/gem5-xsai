@@ -150,6 +150,15 @@ def MatrixKunminghuScheduler():
     return _add_matrix(KunminghuScheduler(), 'intIQ3', 1)
 
 
+if buildEnv['GEM5_ENABLE_MATRIX']:
+    from common.xiangshan import XiangshanCore
+
+    class MatrixXiangshanCore(XiangshanCore):
+        enableMatrixBackend = True
+        enableMatrixMemPort = True
+        scheduler = MatrixKunminghuScheduler()
+
+
 def MatrixKMHV3Scheduler():
     if not buildEnv['GEM5_ENABLE_MATRIX']:
         fatal("Matrix scheduling requires a build with --enable-matrix")
@@ -196,6 +205,11 @@ def configure_xsai_matrix_cpu(cpu):
     cpu.SbufferEntries = 16
     cpu.SbufferEvictThreshold = 7
     cpu.scheduler = MatrixKMHV3VectorScheduler()
+
+    # The XSAI scalar multiplier takes four cycles in the October model.
+    for op in cpu.scheduler.descendants():
+        if isinstance(op, OpDesc) and str(op.opClass) == 'FloatMult':
+            op.opLat = 4
 
     # Match the declared XSAI Matrix IQ and RF topology on the KMHV2 base.
     # Each output retains its own FU: MSET/Release and MMA/Marith are pairs

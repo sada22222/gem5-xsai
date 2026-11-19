@@ -1,8 +1,39 @@
+/*
+ * Copyright (c) 2016 RISC-V Foundation
+ * Copyright (c) 2016 The University of Virginia
+ * Copyright (c) 2020 Barkhausen Institut
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met: redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer;
+ * redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution;
+ * neither the name of the copyright holders nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
 #ifndef __ARCH_RISCV_MATRIX_HH__
 #define __ARCH_RISCV_MATRIX_HH__
 
 #include <cstdint>
 
+#include "arch/riscv/insts/standard.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/regs/renameable_misc.hh"
 #include "arch/riscv/types.hh"
@@ -13,6 +44,15 @@ namespace gem5
 
 namespace RiscvISA
 {
+
+inline constexpr RegVal MatrixTokenCount = 32;
+inline constexpr RegVal MatrixRowNum = 128;
+inline constexpr RegVal MatrixTrLenE8Max = 64;
+inline constexpr RegVal MatrixTrLenE16Max = 32;
+inline constexpr RegVal MatrixAccE32Max = 128;
+inline constexpr RegVal MatrixSewE8 = 0;
+inline constexpr RegVal MatrixSewE16 = 1;
+inline constexpr RegVal MatrixSewE32 = 2;
 
 enum class MatrixElemKind : uint8_t
 {
@@ -35,148 +75,43 @@ struct MatrixStaticInfo
     bool lsuIsB = false;
     bool lsuIsAcc = false;
     bool lsuTranspose = false;
-    uint8_t lsuWidths = 0;
-    MatrixElemKind lsuElemKind = MatrixElemKind::None;
-    uint8_t lsuAccessSize = 0;
+};
+
+class MatrixStaticInst : public RiscvStaticInst
+{
+  protected:
+    using RiscvStaticInst::RiscvStaticInst;
+    MatrixStaticInfo matrixStaticInfo_;
+
+  public:
+    const MatrixStaticInfo &matrixStaticInfo() const { return matrixStaticInfo_; }
+};
+
+class MatrixCSROp : public CSROp
+{
+  protected:
+    using CSROp::CSROp;
+    MatrixStaticInfo matrixStaticInfo_;
+
+  public:
+    const MatrixStaticInfo &matrixStaticInfo() const { return matrixStaticInfo_; }
 };
 
 namespace matrix_static_info
 {
 
-static constexpr uint8_t MatrixOpcode7 = 0x2b;
-static constexpr uint8_t SystemOpcode7 = 0x73;
-static constexpr uint8_t MatrixSewE8 = 0;
-static constexpr uint8_t MatrixSewE16 = 1;
-static constexpr uint8_t MatrixSewE32 = 2;
-
 inline bool
-lsuEncodingLegal(const MatrixStaticInfo &info)
+lsuEncodingLegal(const MatrixStaticInfo &info, uint8_t widths,
+                 MatrixElemKind elem_kind)
 {
     return (info.rd & 0x18) == 0 &&
            (info.lsuIsAcc ? (info.rd & 4) != 0 : (info.rd & 4) == 0) &&
-           info.lsuElemKind != MatrixElemKind::None &&
-           (info.lsuIsAcc ? info.lsuWidths == MatrixSewE32 :
-            (info.lsuWidths == MatrixSewE8 || info.lsuWidths == MatrixSewE16));
-}
-
-inline bool
-isMatrixTileCsr(uint16_t csr_idx)
-{
-    return csr_idx == CSR_MTILEM ||
-           csr_idx == CSR_MTILEN ||
-           csr_idx == CSR_MTILEK;
-}
-
-inline void
-setLsu(MatrixStaticInfo &info, bool is_b, bool is_acc)
-{
-    info.valid = true;
-    info.storeLike = info.funct7 & 1;
-    info.loadLike = !info.storeLike;
-    info.needAmuCtrlCandidate = true;
-    info.lsuIsA = !is_b && !is_acc;
-    info.lsuIsB = is_b;
-    info.lsuIsAcc = is_acc;
-    info.lsuTranspose = info.funct7 & 0x20;
-    info.lsuWidths = is_acc ? MatrixSewE32 : MatrixSewE8;
-    info.lsuElemKind = is_acc ? MatrixElemKind::Int32 : MatrixElemKind::Int8;
-    info.lsuAccessSize = is_acc ? 4 : 1;
+           elem_kind != MatrixElemKind::None &&
+           (info.lsuIsAcc ? widths == MatrixSewE32 :
+            (widths == MatrixSewE8 || widths == MatrixSewE16));
 }
 
 } // namespace matrix_static_info
-
-inline MatrixStaticInfo
-matrixStaticInfoFromMachInst(ExtMachInst mach_inst)
-{
-    using namespace matrix_static_info;
-
-    MatrixStaticInfo info;
-    info.funct7 = mach_inst.funct7;
-    info.rd = mach_inst.rd;
-
-    const bool is_matrix_opcode = mach_inst.opcode7 == MatrixOpcode7;
-    const bool is_csr =
-        mach_inst.opcode7 == SystemOpcode7 && mach_inst.funct3 != 0;
-    const auto csr_idx = static_cast<uint16_t>(mach_inst.funct12);
-    const bool is_matrix_csr = is_csr && isMatrixTileCsr(csr_idx);
-
-    if (is_matrix_csr) {
-        info.valid = true;
-        return info;
-    }
-
-    if (!is_matrix_opcode) {
-        return info;
-    }
-
-    info.valid = false;
-    switch (mach_inst.funct3) {
-      case 0x0:
-        switch (mach_inst.funct7) {
-          case 0x00:
-          case 0x08:
-          case 0x09:
-          case 0x10:
-          case 0x11:
-          case 0x18:
-          case 0x19:
-          case 0x21:
-          case 0x28:
-            info.valid = true;
-            break;
-          default:
-            break;
-        }
-        break;
-
-      case 0x1:
-        switch (mach_inst.funct7) {
-          case 0x00: // MLA.
-          case 0x20: // MLAT.
-          case 0x01: // MSA.
-          case 0x21: // MSAT.
-            setLsu(info, false, false);
-            break;
-          case 0x08: // MLB.
-          case 0x28: // MLBT.
-          case 0x09: // MSB.
-          case 0x29: // MSBT.
-            setLsu(info, true, false);
-            break;
-          case 0x10: // MLC.
-          case 0x30: // MLCT.
-          case 0x11: // MSC.
-          case 0x31: // MSCT.
-            setLsu(info, false, true);
-            break;
-          default:
-            break;
-        }
-        break;
-
-      case 0x2:
-      case 0x3:
-        if (mach_inst.funct7 == 0x00) {
-            info.valid = true;
-            info.needAmuCtrlCandidate = true;
-        }
-        break;
-
-      case 0x4:
-        if (mach_inst.funct7 == 0x40 ||
-            mach_inst.funct7 == 0x48 ||
-            mach_inst.funct7 == 0x50) {
-            info.valid = true;
-            info.needAmuCtrlCandidate = mach_inst.funct7 == 0x48;
-        }
-        break;
-
-      default:
-        break;
-    }
-
-    return info;
-}
 
 inline const auto MatrixRenamedTileMReg =
     RegId(RMiscRegClass, rmisc_reg::_MtilemIdx);

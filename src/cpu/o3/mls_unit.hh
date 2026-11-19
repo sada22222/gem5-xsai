@@ -1,9 +1,10 @@
 #ifndef __CPU_O3_MLS_UNIT_HH__
 #define __CPU_O3_MLS_UNIT_HH__
 
+#include <array>
 #include <cstdint>
 #include <deque>
-#include <functional>
+#include <list>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -20,6 +21,8 @@
 namespace gem5
 {
 
+struct BaseO3CPUParams;
+
 namespace o3
 {
 
@@ -33,6 +36,7 @@ class MlsVirtualQueue
         InstSeqNum robSeqNum = 0;
         bool allocated = false;
         bool finished = false;
+        DynInstPtr waitingForReplay;
     };
 
     MlsVirtualQueue(unsigned num_threads, unsigned capacity = 8);
@@ -41,12 +45,13 @@ class MlsVirtualQueue
     bool hasEntry(const DynInstPtr &inst) const;
     bool allocate(const DynInstPtr &inst);
     bool markFinished(const DynInstPtr &inst);
+    void waitForReplaySlot(const DynInstPtr &inst);
+    DynInstPtr takeReplayWaiter(ThreadID tid);
     unsigned retireCommitted(ThreadID tid, InstSeqNum committed_seq);
     unsigned squash(ThreadID tid, InstSeqNum squash_seq);
 
     unsigned freeEntries(ThreadID tid) const;
     unsigned size(ThreadID tid) const;
-    unsigned capacity() const { return queueCapacity; }
 
   private:
     using Queue = std::deque<unsigned>;
@@ -65,12 +70,6 @@ class MlsVirtualQueue
 class MlsReplayQueue
 {
   public:
-    enum class ReplayCause : uint8_t
-    {
-        None = 0,
-        TranslationResultPending,
-    };
-
     struct TranslationContext
     {
         RequestPtr request;
@@ -78,6 +77,8 @@ class MlsReplayQueue
         bool finished = false;
         bool squashed = false;
         std::vector<RequestPtr> pageRequests;
+        // First accessed byte on each 64-byte backend beat, or 64 if unused.
+        std::vector<std::array<uint8_t, 64>> pageLines;
         size_t nextPage = 0;
         std::shared_ptr<matrix::MatrixPageMappings> pageMappings =
             std::make_shared<matrix::MatrixPageMappings>();
@@ -85,15 +86,12 @@ class MlsReplayQueue
 
     struct ReplayState
     {
-        ReplayCause cause = ReplayCause::None;
         Addr vaddr = 0;
         RegVal stride = 0;
         RegVal tile0 = 0;
         RegVal tile1 = 0;
         RequestPtr request;
         std::shared_ptr<TranslationContext> translationContext;
-        bool translationComplete = false;
-        bool translationFault = false;
     };
 
     struct Entry
@@ -110,30 +108,14 @@ class MlsReplayQueue
     MlsReplayQueue(unsigned num_threads, unsigned capacity = 8,
                    Tick replay_select_latency = 10000);
 
-    bool hasEntry(const DynInstPtr &inst) const;
-    const ReplayState *getState(const DynInstPtr &inst) const;
-    bool allocateOrUpdate(
-        const DynInstPtr &inst, const ReplayState &state, bool ready);
-    void refreshReady(
-        ThreadID tid,
-        const std::function<bool(const DynInstPtr &, ReplayState &)> &ready_fn);
+    ReplayState *reserve(const DynInstPtr &inst);
     bool scheduleNext(ThreadID tid, DynInstPtr &inst_out);
-    bool completeRetry(const DynInstPtr &inst);
+    void complete(const DynInstPtr &inst);
     unsigned squash(ThreadID tid, InstSeqNum squash_seq);
 
-    unsigned size(ThreadID tid) const;
-    unsigned freeEntries(ThreadID tid) const;
-    unsigned capacity() const { return queueCapacity; }
-
   private:
-    Entry *findEntryBySlot(ThreadID tid, unsigned slot);
-    const Entry *findEntryBySlot(ThreadID tid, unsigned slot) const;
-    Entry *findEntryByInst(const DynInstPtr &inst);
-    const Entry *findEntryByInst(const DynInstPtr &inst) const;
-    std::optional<unsigned> allocateSlot(ThreadID tid);
     void freeEntry(Entry &entry);
 
-    const unsigned queueCapacity;
     const Tick replaySelectLatency;
     std::vector<std::vector<Entry>> entries;
 };
@@ -141,41 +123,27 @@ class MlsReplayQueue
 class MlsUnit
 {
   public:
-    struct IssueResult
-    {
-        bool needReplay = false;
-    };
+    MlsUnit(CPU *cpu, const BaseO3CPUParams &params);
 
-    explicit MlsUnit(CPU *cpu);
-
-    void setVirtualQueue(MlsVirtualQueue *queue) { virtualQueue = queue; }
-    void setReplayQueue(MlsReplayQueue *queue) { replayQueue = queue; }
-    IssueResult issue(const DynInstPtr &inst);
-    bool replayReady(const DynInstPtr &inst,
-                     MlsReplayQueue::ReplayState &state) const;
+    bool issue(const DynInstPtr &inst);
+    bool canAllocate(ThreadID tid, unsigned count = 1) const;
+    bool allocate(const DynInstPtr &inst);
+    void scheduleReplay(const std::list<ThreadID> &active_threads);
+    unsigned squash(ThreadID tid, InstSeqNum squash_seq);
+    unsigned retireCommitted(ThreadID tid, InstSeqNum committed_seq);
 
   private:
-    struct StageState;
-
-    unsigned matrixMemAccessSizeBytes(const DynInstPtr &inst) const;
-    Fault matrixMemEarlyFault(const DynInstPtr &inst,
-                              const StageState &state) const;
-    bool ensureReplayReady(const DynInstPtr &inst,
-                           MlsReplayQueue::ReplayState &state) const;
-    void deriveStage0Shape(const DynInstPtr &inst, StageState &state) const;
-    void captureStage0(const DynInstPtr &inst, StageState &state) const;
-    void restoreStage0FromReplay(
+    void retryWaiting(ThreadID tid);
+    Fault matrixMemEarlyFault(
         const DynInstPtr &inst,
-        const MlsReplayQueue::ReplayState &replay_state,
-        StageState &state) const;
-    void runStage1(const DynInstPtr &inst, StageState &state) const;
-    void runStage3(const DynInstPtr &inst, StageState &state) const;
-    MlsReplayQueue::ReplayState buildReplayState(
-        const StageState &state) const;
+        const MlsReplayQueue::ReplayState &state) const;
+    Fault prepareTranslation(const DynInstPtr &inst,
+                             MlsReplayQueue::ReplayState &state,
+                             Fault fault) const;
 
     CPU *cpu;
-    MlsVirtualQueue *virtualQueue = nullptr;
-    MlsReplayQueue *replayQueue = nullptr;
+    MlsVirtualQueue virtualQueue;
+    MlsReplayQueue replayQueue;
 };
 
 } // namespace o3

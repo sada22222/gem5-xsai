@@ -50,15 +50,17 @@
 #include "cpu/reg_class.hh"
 #include "cpu/static_inst_fwd.hh"
 #include "cpu/translation.hh"
-
-#if GEM5_ENABLE_MATRIX
-#include "matrix/MatrixTypes.hh"
-
-#endif
 #include "mem/request.hh"
 
 namespace gem5
 {
+
+#if GEM5_ENABLE_MATRIX
+namespace matrix
+{
+struct CuteRequest;
+} // namespace matrix
+#endif
 
 /**
  * The ExecContext is an abstract base class the provides the
@@ -256,12 +258,6 @@ class ExecContext
 
     virtual bool
     stageMatrixTokenReset(RegVal token_idx)
-    {
-        return false;
-    }
-
-    virtual bool
-    stageMatrixTokenRelease(RegVal token_idx)
     {
         return false;
     }

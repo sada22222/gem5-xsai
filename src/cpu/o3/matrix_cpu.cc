@@ -56,6 +56,7 @@
 #include "matrix/CUTETOP.hh"
 #include "matrix/MatrixTypes.hh"
 #include "matrix/MemoryLoader.hh"
+#include "sim/full_system.hh"
 #include "sim/sim_exit.hh"
 
 namespace gem5
@@ -63,6 +64,94 @@ namespace gem5
 
 namespace o3
 {
+
+Port &
+CPU::getPort(const std::string &if_name, PortID idx)
+{
+    if (if_name == "matrix_mem_port") {
+        panic_if(!enableMatrixMemPort,
+                 "matrix_mem_port requested while enableMatrixMemPort=false");
+        return *matrixState->memoryPort;
+    }
+
+    return BaseCPU::getPort(if_name, idx);
+}
+
+void
+CPU::readMatrixRegs(ThreadID tid)
+{
+    auto diffAllStates = this->diffAllStates[tid];
+    diffAllStates->gem5RegFile.mcsr =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMCSR, tid);
+    diffAllStates->gem5RegFile.mxrm =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMXRM, tid);
+    diffAllStates->gem5RegFile.msat =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMSAT, tid);
+    diffAllStates->gem5RegFile.mfflags =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMFFLAGS, tid);
+    diffAllStates->gem5RegFile.mfrm =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMFRM, tid);
+    diffAllStates->gem5RegFile.msaten =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMSATEN, tid);
+    diffAllStates->gem5RegFile.tlenb =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XTLENB, tid);
+    diffAllStates->gem5RegFile.trlenb =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XTRLENB, tid);
+    diffAllStates->gem5RegFile.alenb =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XALENB, tid);
+    diffAllStates->gem5RegFile.mtilem =
+        readMiscRegNoEffect(RiscvISA::MISCREG_MTILEM, tid);
+    diffAllStates->gem5RegFile.mtilen =
+        readMiscRegNoEffect(RiscvISA::MISCREG_MTILEN, tid);
+    diffAllStates->gem5RegFile.mtilek =
+        readMiscRegNoEffect(RiscvISA::MISCREG_MTILEK, tid);
+    // msync is the number of synchronization registers, not a token value.
+    diffAllStates->gem5RegFile.msync = RiscvISA::MatrixTokenCount;
+    for (unsigned i = 0; i < 8; ++i) {
+        diffAllStates->gem5RegFile.mcfg[i] =
+            readMiscRegNoEffect(RiscvISA::MISCREG_MCFG0 + i, tid);
+    }
+}
+
+void
+CPU::checkMatrixCheckpoint(ThreadID tid) const
+{
+    if (tid == 0 && matrixHasLiveState()) {
+        panic("Serializing O3 CPU with live matrix register state is "
+              "unsupported; checkpoint would lose backend register contents.");
+    }
+
+    if (tid == 0 && matrixHasPendingWork()) {
+        panic("Serializing O3 CPU with pending or live matrix backend state "
+              "is unsupported; drain/checkpoint must not lose matrix "
+              "register contents.");
+    }
+}
+
+void
+CPU::checkMatrixDrain() const
+{
+    if (matrixHasLiveState()) {
+        panic("Draining O3 CPU with live matrix register state is unsupported; "
+              "checkpoint would lose backend register contents.");
+    }
+}
+
+void
+CPU::checkMatrixSwitchOut() const
+{
+    panic_if(matrixHasLiveState() || matrixHasPendingWork(),
+             "Switching O3 CPU with pending or live Matrix state is "
+             "unsupported; CPU switch would lose backend state.");
+}
+
+void
+CPU::commitMatrixResetToken(const DynInstPtr &inst)
+{
+    if (const auto &token = inst->matrixData().stagedMatrixTokenReset) {
+        commitMatrixResetToken(inst->threadNumber, *token, inst->seqNum);
+    }
+}
 
 MatrixCpuState::MatrixCpuState() = default;
 MatrixCpuState::~MatrixCpuState() = default;
@@ -178,10 +267,9 @@ CPU::matrixRegClasses(const BaseO3CPUParams &params)
 {
     // Configure the architectural count before PhysRegFile and the rename
     // maps retain references to the ISA's register classes.
-    if (!params.enableMatrixBackend) {
-        for (auto *isa : params.isa) {
-            static_cast<TheISA::ISA *>(isa)->useNonMatrixRegClasses();
-        }
+    for (auto *isa : params.isa) {
+        static_cast<TheISA::ISA *>(isa)->setMatrixEnabled(
+            params.enableMatrixBackend);
     }
     return params.isa[0]->regClasses();
 }
@@ -194,6 +282,8 @@ CPU::initMatrix(const BaseO3CPUParams &params)
     if (!enableMatrixBackend && !enableMatrixMemPort) {
         return;
     }
+    fatal_if(params.numThreads != 1,
+             "Matrix requires one hardware thread");
     if (enableMatrixBackend && difftestEnabled()) {
         for (const auto &state : diffAllStates) {
             fatal_if(!state->proxy->hasMatrixEvents() ||
@@ -207,12 +297,6 @@ CPU::initMatrix(const BaseO3CPUParams &params)
         matrixState->memoryPort = std::make_unique<MatrixMemPort>(
             name() + ".matrix_mem_port", this, params.matrixRmwAcquire);
     }
-    matrixState->shadowTokens.assign(
-        numThreads,
-        std::vector<RegVal>(TheISA::ISA::MatrixTokenCount, 0));
-    matrixState->resetSeqs.assign(
-        numThreads,
-        std::vector<InstSeqNum>(TheISA::ISA::MatrixTokenCount, 0));
     if (enableMatrixBackend) {
         constexpr unsigned detailedCuteFifoDepth = 8;
         matrix::DetailedCuteBackend::TimingConfig timing_config;
@@ -222,8 +306,7 @@ CPU::initMatrix(const BaseO3CPUParams &params)
             detailedCuteFifoDepth,
             matrix::MatrixRegFile::DefaultAbRegCount,
             matrix::MatrixRegFile::DefaultCRegCount,
-            timing_config,
-            this);
+            timing_config, this);
         if (enableMatrixMemPort) {
             detailed_backend->setTimingMemoryAdapter(matrixState->memoryPort.get());
         }
@@ -235,32 +318,26 @@ void
 CPU::commitMatrixResetToken(ThreadID tid, RegVal token_idx,
                             InstSeqNum seq_num)
 {
-    assert(tid < matrixState->shadowTokens.size());
-    assert(token_idx < matrixState->shadowTokens[tid].size());
+    assert(token_idx < matrixState->resetSeqs.size());
     DPRINTF(Commit,
             "Matrix reset token commit [tid:%i] [sn:%llu] token=%llu.\n",
             tid, seq_num, token_idx);
-    matrixState->shadowTokens[tid][token_idx] = 0;
-    matrixState->resetSeqs[tid][token_idx] = seq_num;
+    matrixState->resetSeqs[token_idx] = seq_num;
     isa[tid]->resetMatrixToken(token_idx);
 }
 
 bool
-CPU::matrixShadowTokenReady(ThreadID tid, RegVal token_idx,
-                            RegVal threshold) const
+CPU::matrixTokenReady(ThreadID tid, RegVal token, RegVal threshold) const
 {
-    assert(tid < matrixState->shadowTokens.size());
-    assert(token_idx < matrixState->shadowTokens[tid].size());
-    return matrixState->shadowTokens[tid][token_idx] >= threshold;
+    return isa[tid]->matrixTokenReady(token, threshold);
 }
 
 void
 CPU::commitMatrixReleaseToken(ThreadID tid, RegVal token_idx,
                               InstSeqNum seq_num)
 {
-    assert(tid < matrixState->shadowTokens.size());
-    assert(token_idx < matrixState->shadowTokens[tid].size());
-    const auto reset_seq = matrixState->resetSeqs[tid][token_idx];
+    assert(token_idx < matrixState->resetSeqs.size());
+    const auto reset_seq = matrixState->resetSeqs[token_idx];
     if (reset_seq != 0 && seq_num <= reset_seq) {
         ++matrixState->staleReleases;
         DPRINTF(Commit,
@@ -269,12 +346,9 @@ CPU::commitMatrixReleaseToken(ThreadID tid, RegVal token_idx,
                 tid, seq_num, token_idx, reset_seq);
         return;
     }
-    DPRINTF(Commit,
-            "Matrix release temporary token update [tid:%i] [sn:%llu] "
-            "token=%llu value=%#x.\n",
-            tid, seq_num, token_idx, matrixState->shadowTokens[tid][token_idx] + 1);
-    matrixState->shadowTokens[tid][token_idx]++;
     isa[tid]->releaseMatrixToken(token_idx);
+    DPRINTF(Commit, "Matrix release [tid:%i] [sn:%llu] token=%llu.\n",
+            tid, seq_num, token_idx);
 }
 
 void
@@ -334,7 +408,7 @@ CPU::serviceMatrixBackend()
                 NemuAmuCtrlEvent event;
                 toNemuAmuCtrl(request, event);
                 const auto token = request.release.tokenIndex;
-                if (completion.seq > matrixState->resetSeqs[it->second.tid][token]) {
+                if (completion.seq > matrixState->resetSeqs[token]) {
                     const auto &proxy = diffAllStates.at(it->second.tid)->proxy;
                     panic_if(proxy->amu_exec(&event, nullptr) != 0,
                              "Matrix reference release failed [sn:%llu]",
@@ -460,20 +534,6 @@ CPU::matrixHasPendingWork() const
             matrixState->backend->hasCompletion() || !matrixState->owners.empty());
 }
 
-void
-CPU::syncMatrixTokens()
-{
-    if (!matrixState) {
-        return;
-    }
-    for (ThreadID tid = 0; tid < numThreads; ++tid) {
-        for (RegVal token = 0; token < TheISA::ISA::MatrixTokenCount; ++token) {
-            matrixState->shadowTokens[tid][token] = isa[tid]->matrixTokenValue(token);
-            matrixState->resetSeqs[tid][token] = 0;
-        }
-    }
-}
-
 } // namespace gem5::o3
 
 namespace gem5::o3
@@ -546,7 +606,7 @@ CPU::checkMatrixCommit(ThreadID tid, const DynInstPtr &inst)
              inst->pcState().instAddr(), event.op, event.msyncRd, event.pc);
     if (event.op == 1) {
         const auto threshold = readArchIntReg(riscv->machInst.rs1, tid);
-        panic_if(!matrixShadowTokenReady(tid, event.msyncRd, threshold),
+        panic_if(!matrixTokenReady(tid, event.msyncRd, threshold),
                  "Matrix acquire committed before release [tid:%u] "
                  "[sn:%llu] token=%u threshold=%llu", tid, inst->seqNum,
                  event.msyncRd, threshold);

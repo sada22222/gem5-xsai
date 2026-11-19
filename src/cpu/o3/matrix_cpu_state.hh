@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "arch/riscv/matrix.hh"
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "cpu/inst_seq.hh"
@@ -105,8 +106,7 @@ struct MatrixCpuState
     };
     std::unique_ptr<MatrixMemPort> memoryPort;
     std::unique_ptr<matrix::DetailedCuteBackend> backend;
-    std::vector<std::vector<RegVal>> shadowTokens;
-    std::vector<std::vector<InstSeqNum>> resetSeqs;
+    std::array<InstSeqNum, RiscvISA::MatrixTokenCount> resetSeqs{};
     std::unordered_map<InstSeqNum, Owner> owners;
     std::deque<InstSeqNum> checkOrder;
     std::map<std::pair<ThreadID, uint8_t>, std::vector<uint8_t>> verified;

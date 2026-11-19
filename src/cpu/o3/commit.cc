@@ -2098,13 +2098,7 @@ Commit::commitInsts()
     }
 
 #if GEM5_ENABLE_MATRIX
-    if (cpu->isMatrixBackendEnabled()) {
-        for (ThreadID tid : *activeThreads) {
-            if (rob->tryIssueMatrixAmuEntry(tid)) {
-                break;
-            }
-        }
-    }
+    rob->issueMatrixAmu();
 
 #endif
     DPRINTF(CommitRate, "%i\n", num_committed);
@@ -2446,12 +2440,7 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
         iewStage->setLastRetiredHtmUid(tid, head_inst->getHtmTransactionUid());
 
 #if GEM5_ENABLE_MATRIX
-    if (head_inst->hasStagedMatrixTokenReset()) {
-        cpu->commitMatrixResetToken(
-            tid, head_inst->stagedMatrixTokenResetIndex(),
-            head_inst->seqNum);
-    }
-
+    cpu->commitMatrixResetToken(head_inst);
 #endif
     if (valuePred && head_inst->canLVP() && (inst_fault == NoFault)) {
         // essential trainning info for all value predictors
@@ -2677,27 +2666,10 @@ Commit::moveInstsToBuffer()
                         commitStatus[i] == TrapPending;
         const unsigned allocation = rob->isHybrid() ? hybrid_plan.size() :
             std::min<unsigned>(fixedbuffer[i].size(), renameWidth);
-#if GEM5_ENABLE_MATRIX
-        const bool robEntryBlock =
-            !rob->canAllocate(i, allocation);
-        unsigned amuEntryDemand = 0;
-        if (cpu->isMatrixBackendEnabled()) {
-            auto inst_it = fixedbuffer[i].begin();
-            const auto window = std::min<unsigned>(fixedbuffer[i].size(), renameWidth);
-            for (unsigned inst_num = 0; inst_num < window;
-                 ++inst_num, ++inst_it) {
-                const auto &inst = *inst_it;
-                if (inst && !inst->isSquashed() &&
-                    inst->isMatrixInst() && inst->matrixNeedAmuCtrl()) {
-                    ++amuEntryDemand;
-                }
-            }
-        }
-        const bool matrixAmuEntryBlock =
-            rob->numFreeMatrixAmuEntries(i) < amuEntryDemand;
-        bool block = robEntryBlock || matrixAmuEntryBlock || robblock;
-#else
         bool block = !rob->canAllocate(i, allocation) || robblock;
+#if GEM5_ENABLE_MATRIX
+        block = block ||
+            !rob->canAllocateMatrixAmu(i, fixedbuffer[i], renameWidth);
 #endif
         bool active = !block && !fixedbuffer[i].empty();
         StallReason block_reason = StallReason::NoStall;
@@ -2721,18 +2693,7 @@ Commit::moveInstsToBuffer()
                 block_reason = StallReason::ROBFull;
             }
         }
-#if GEM5_ENABLE_MATRIX
-        DPRINTF(Commit,
-                "Thread %i: block %i robblock %i robEntryBlock %i "
-                "matrixAmuEntryBlock %i active %i shadowFree %u shadowDemand %u "
-                "renameBuffered %llu\n",
-                i, block, robblock, robEntryBlock, matrixAmuEntryBlock, active,
-                rob->numFreeMatrixAmuEntries(i),
-                amuEntryDemand,
-                static_cast<unsigned long long>(fixedbuffer[i].size()));
-#else
         DPRINTF(Commit, "Thread %i: block %i robblock %i active %i\n", i, block, robblock, active);
-#endif
 
         stallSig->blockIEW[i] = block;
         stallSig->iewBlockReason[i] = block ? block_reason : StallReason::NoStall;

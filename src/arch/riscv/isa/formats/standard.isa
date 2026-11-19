@@ -491,7 +491,12 @@ def template CSRExecute {{
             visibleMask = SI_MASK & xc->readMiscReg(MISCREG_MIDELEG);
         }
 
-        %(csr_read)s;
+        if (csr == CSR_FCSR) {
+            olddata = xc->readMiscReg(MISCREG_FFLAGS) |
+                      (xc->readMiscReg(MISCREG_FRM) << FRM_OFFSET);
+        } else {
+            olddata = xc->readMiscReg(effectiveMiscReg);
+        }
         auto olddata_all = olddata;
 
         olddata &= visibleMask;
@@ -548,7 +553,6 @@ def template CSRExecute {{
                 break;
             }
         }
-        %(post_csr_write)s;
         %(op_wb)s;
         return NoFault;
     }
@@ -661,21 +665,7 @@ def format SystemOp(code, *opt_flags) {{
 }};
 
 def format CSROp(code, *opt_flags) {{
-    iop = InstObjParams(
-        name, Name, 'CSROp',
-        {
-            'code': code,
-            'csr_read': '''
-                if (csr == CSR_FCSR) {
-                    olddata = xc->readMiscReg(MISCREG_FFLAGS) |
-                              (xc->readMiscReg(MISCREG_FRM) << FRM_OFFSET);
-                } else {
-                    olddata = xc->readMiscReg(effectiveMiscReg);
-                }
-            ''',
-            'post_csr_write': ''
-        },
-        opt_flags)
+    iop = InstObjParams(name, Name, 'CSROp', code, opt_flags)
     header_output = BasicDeclare.subst(iop)
     decoder_output = CSRConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)

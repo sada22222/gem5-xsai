@@ -148,7 +148,6 @@ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
 
 #if GEM5_ENABLE_MATRIX
     initMatrixInstInfo();
-    clearMatrixPayload();
 
 #endif
 #ifndef NDEBUG

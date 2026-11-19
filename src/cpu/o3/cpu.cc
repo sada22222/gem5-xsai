@@ -49,6 +49,12 @@
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/regs/vector.hh"
 #include "config/gem5_enable_matrix.hh"
+#include "params/RiscvDecoder.hh"
+
+#if GEM5_ENABLE_MATRIX
+#include "arch/riscv/matrix.hh"
+
+#endif
 #include "config/the_isa.hh"
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
@@ -68,7 +74,6 @@
 #include "debug/Quiesce.hh"
 #include "debug/ValueCommit.hh"
 #include "enums/MemoryMode.hh"
-#include "params/RiscvDecoder.hh"
 #include "sim/async.hh"
 #include "sim/cur_tick.hh"
 #include "sim/full_system.hh"
@@ -78,7 +83,6 @@
 
 #if GEM5_ENABLE_MATRIX
 #include "cpu/o3/matrix_cpu_state.hh"
-#include "matrix/CUTETOP.hh"
 
 #endif
 namespace gem5
@@ -751,26 +755,23 @@ CPU::init()
     commit.setThreads(thread);
 }
 
-#if GEM5_ENABLE_MATRIX
-Port &
-CPU::getPort(const std::string &if_name, PortID idx)
-{
-    if (if_name == "matrix_mem_port") {
-        panic_if(!enableMatrixMemPort,
-                 "matrix_mem_port requested while enableMatrixMemPort=false");
-        return *matrixState->memoryPort;
-    }
-
-    return BaseCPU::getPort(if_name, idx);
-}
-
-#endif
 void
 CPU::startup()
 {
     BaseCPU::startup();
 #if GEM5_ENABLE_MATRIX
-    syncMatrixTokens();
+    if (enableMatrixBackend) {
+        // ISA checkpoint loading has finished. Restore renamed tile sources
+        // from the committed CSRs before fetch can read them.
+        for (ThreadID tid = 0; tid < numThreads; ++tid) {
+            setArchReg(TheISA::MatrixRenamedTileMReg,
+                       readMiscRegNoEffect(TheISA::MISCREG_MTILEM, tid), tid);
+            setArchReg(TheISA::MatrixRenamedTileNReg,
+                       readMiscRegNoEffect(TheISA::MISCREG_MTILEN, tid), tid);
+            setArchReg(TheISA::MatrixRenamedTileKReg,
+                       readMiscRegNoEffect(TheISA::MISCREG_MTILEK, tid), tid);
+        }
+    }
 #endif
 
     fetch.startupStage();
@@ -1057,16 +1058,7 @@ void
 CPU::serializeThread(CheckpointOut &cp, ThreadID tid) const
 {
 #if GEM5_ENABLE_MATRIX
-    if (tid == 0 && matrixHasLiveState()) {
-        panic("Serializing O3 CPU with live matrix register state is "
-              "unsupported; checkpoint would lose backend register contents.");
-    }
-
-    if (tid == 0 && matrixHasPendingWork()) {
-        panic("Serializing O3 CPU with pending or live matrix backend state "
-              "is unsupported; drain/checkpoint must not lose matrix "
-              "register contents.");
-    }
+    checkMatrixCheckpoint(tid);
 #endif
     thread[tid]->serialize(cp);
 }
@@ -1084,11 +1076,7 @@ CPU::drain()
     deschedulePowerGatingEvent();
 
 #if GEM5_ENABLE_MATRIX
-    if (matrixHasLiveState()) {
-        panic("Draining O3 CPU with live matrix register state is unsupported; "
-              "checkpoint would lose backend register contents.");
-    }
-
+    checkMatrixDrain();
 #endif
     // If the CPU isn't doing anything, then return immediately.
     if (switchedOut())
@@ -1252,9 +1240,7 @@ void
 CPU::switchOut()
 {
 #if GEM5_ENABLE_MATRIX
-    panic_if(matrixHasLiveState() || matrixHasPendingWork(),
-             "Switching O3 CPU with pending or live Matrix state is "
-             "unsupported; CPU switch would lose backend state.");
+    checkMatrixSwitchOut();
 #endif
     DPRINTF(O3CPU, "Switching out\n");
     BaseCPU::switchOut();
@@ -1957,37 +1943,8 @@ CPU::readGem5Regs(ThreadID tid)
         (readMiscRegNoEffect(RiscvISA::MISCREG_FRM, tid) & 0x7) << 5 |
         (readMiscRegNoEffect(RiscvISA::MISCREG_FFLAGS, tid) & 0x1f);
 #if GEM5_ENABLE_MATRIX
-    diffAllStates->gem5RegFile.mcsr =
-        readMiscRegNoEffect(RiscvISA::MISCREG_XMCSR, tid);
-    diffAllStates->gem5RegFile.mxrm =
-        readMiscRegNoEffect(RiscvISA::MISCREG_XMXRM, tid);
-    diffAllStates->gem5RegFile.msat =
-        readMiscRegNoEffect(RiscvISA::MISCREG_XMSAT, tid);
-    diffAllStates->gem5RegFile.mfflags =
-        readMiscRegNoEffect(RiscvISA::MISCREG_XMFFLAGS, tid);
-    diffAllStates->gem5RegFile.mfrm =
-        readMiscRegNoEffect(RiscvISA::MISCREG_XMFRM, tid);
-    diffAllStates->gem5RegFile.msaten =
-        readMiscRegNoEffect(RiscvISA::MISCREG_XMSATEN, tid);
-    diffAllStates->gem5RegFile.tlenb =
-        readMiscRegNoEffect(RiscvISA::MISCREG_XTLENB, tid);
-    diffAllStates->gem5RegFile.trlenb =
-        readMiscRegNoEffect(RiscvISA::MISCREG_XTRLENB, tid);
-    diffAllStates->gem5RegFile.alenb =
-        readMiscRegNoEffect(RiscvISA::MISCREG_XALENB, tid);
-    diffAllStates->gem5RegFile.mtilem =
-        readMiscRegNoEffect(RiscvISA::MISCREG_MTILEM, tid);
-    diffAllStates->gem5RegFile.mtilen =
-        readMiscRegNoEffect(RiscvISA::MISCREG_MTILEN, tid);
-    diffAllStates->gem5RegFile.mtilek =
-        readMiscRegNoEffect(RiscvISA::MISCREG_MTILEK, tid);
-    // msync is the number of synchronization registers, not a token value.
-    diffAllStates->gem5RegFile.msync = RiscvISA::ISA::MatrixTokenCount;
-    for (unsigned i = 0; i < 8; ++i) {
-        diffAllStates->gem5RegFile.mcfg[i] =
-            readMiscRegNoEffect(RiscvISA::MISCREG_MCFG0 + i, tid);
-    }
-#endif // GEM5_ENABLE_MATRIX
+    readMatrixRegs(tid);
+#endif
     for (int i = 0; i < 32; i++) {
         diffAllStates->gem5RegFile[i] = readArchIntReg(i, tid);
         diffAllStates->gem5RegFile[i + 32] = readArchFloatReg(i, tid);

@@ -2778,17 +2778,6 @@ decode QUADRANT {
                         data = Rs1;
                         write = RS1 != 0;
                     }}, IsSerializeAfter,IsNonSpeculative, No_OpClass);
-#if GEM5_ENABLE_MATRIX
-                    0xCC5:MatrixCarrierRs1WriteCSROp::csrrw_mtilem(
-                    MatrixRenamedTileMReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC6:MatrixCarrierRs1WriteCSROp::csrrw_mtilen(
-                    MatrixRenamedTileNReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC7:MatrixCarrierRs1WriteCSROp::csrrw_mtilek(
-                    MatrixRenamedTileKReg, {{
-                    }}, MatrixCsrOp);
-#endif
                     0x100:csrrw_s({{
                         auto v = xc->readMiscReg(MISCREG_VIRMODE);
                         if(v)
@@ -2797,7 +2786,7 @@ decode QUADRANT {
                         data = Rs1;
                         write = RS1 != 0;
                     }}, IsUpdateVsstatusSd,IsUpdateMstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrw({{
+                    default: MatrixCSRDispatch::csrrw({{
                         Rd = data;
                         data = Rs1;
                         write = RS1 != 0;
@@ -2809,17 +2798,6 @@ decode QUADRANT {
                         data |= Rs1;
                         write = RS1 != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
-#if GEM5_ENABLE_MATRIX
-                    0xCC5:MatrixCarrierRs1SetCSROp::csrrs_mtilem(
-                    MatrixRenamedTileMReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC6:MatrixCarrierRs1SetCSROp::csrrs_mtilen(
-                    MatrixRenamedTileNReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC7:MatrixCarrierRs1SetCSROp::csrrs_mtilek(
-                    MatrixRenamedTileKReg, {{
-                    }}, MatrixCsrOp);
-#endif
                     0x100:csrrs_s({{
                         auto v = xc->readMiscReg(MISCREG_VIRMODE);
                         if(v)
@@ -2828,7 +2806,7 @@ decode QUADRANT {
                         data |= Rs1;
                         write = RS1 != 0;
                     }}, IsUpdateVsstatusSd,IsUpdateMstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrs({{
+                    default: MatrixCSRDispatch::csrrs({{
                         Rd = data;
                         data |= Rs1;
                         write = RS1 != 0;
@@ -2840,17 +2818,6 @@ decode QUADRANT {
                         data &= ~Rs1;
                         write = RS1 != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
-#if GEM5_ENABLE_MATRIX
-                    0xCC5:MatrixCarrierRs1ClearCSROp::csrrc_mtilem(
-                    MatrixRenamedTileMReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC6:MatrixCarrierRs1ClearCSROp::csrrc_mtilen(
-                    MatrixRenamedTileNReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC7:MatrixCarrierRs1ClearCSROp::csrrc_mtilek(
-                    MatrixRenamedTileKReg, {{
-                    }}, MatrixCsrOp);
-#endif
                     0x100:csrrc_s({{
                         auto v = xc->readMiscReg(MISCREG_VIRMODE);
                         if(v)
@@ -2859,7 +2826,7 @@ decode QUADRANT {
                         data &= ~Rs1;
                         write = RS1 != 0;
                     }}, IsUpdateVsstatusSd,IsUpdateMstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrc({{
+                    default: MatrixCSRDispatch::csrrc({{
                         Rd = data;
                         data &= ~Rs1;
                         write = RS1 != 0;
@@ -2871,17 +2838,6 @@ decode QUADRANT {
                         data = uimm;
                         write = uimm != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
-#if GEM5_ENABLE_MATRIX
-                    0xCC5:MatrixCarrierUimmWriteCSROp::csrrwi_mtilem(
-                    MatrixRenamedTileMReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC6:MatrixCarrierUimmWriteCSROp::csrrwi_mtilen(
-                    MatrixRenamedTileNReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC7:MatrixCarrierUimmWriteCSROp::csrrwi_mtilek(
-                    MatrixRenamedTileKReg, {{
-                    }}, MatrixCsrOp);
-#endif
                     0x100:csrrwi_s({{
                         auto v = xc->readMiscReg(MISCREG_VIRMODE);
                         if(v)
@@ -2890,7 +2846,7 @@ decode QUADRANT {
                         data = uimm;
                         write = uimm != 0;
                     }}, IsUpdateVsstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrwi({{
+                    default: MatrixCSRDispatch::csrrwi({{
                         Rd = data;
                         data = uimm;
                         write = uimm != 0;
@@ -2902,17 +2858,6 @@ decode QUADRANT {
                         data |= uimm;
                         write = uimm != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
-#if GEM5_ENABLE_MATRIX
-                    0xCC5:MatrixCarrierUimmSetCSROp::csrrsi_mtilem(
-                    MatrixRenamedTileMReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC6:MatrixCarrierUimmSetCSROp::csrrsi_mtilen(
-                    MatrixRenamedTileNReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC7:MatrixCarrierUimmSetCSROp::csrrsi_mtilek(
-                    MatrixRenamedTileKReg, {{
-                    }}, MatrixCsrOp);
-#endif
                     0x100:csrrsi_s({{
                         auto v = xc->readMiscReg(MISCREG_VIRMODE);
                         if(v)
@@ -2921,7 +2866,7 @@ decode QUADRANT {
                         data |= uimm;
                         write = uimm != 0;
                     }}, IsUpdateVsstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrsi({{
+                    default: MatrixCSRDispatch::csrrsi({{
                         Rd = data;
                         data |= uimm;
                         write = uimm != 0;
@@ -2933,17 +2878,6 @@ decode QUADRANT {
                         data &= ~uimm;
                         write = uimm != 0;
                     }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
-#if GEM5_ENABLE_MATRIX
-                    0xCC5:MatrixCarrierUimmClearCSROp::csrrci_mtilem(
-                    MatrixRenamedTileMReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC6:MatrixCarrierUimmClearCSROp::csrrci_mtilen(
-                    MatrixRenamedTileNReg, {{
-                    }}, MatrixCsrOp);
-                    0xCC7:MatrixCarrierUimmClearCSROp::csrrci_mtilek(
-                    MatrixRenamedTileKReg, {{
-                    }}, MatrixCsrOp);
-#endif
                     0x100:csrrci_s({{
                         auto v = xc->readMiscReg(MISCREG_VIRMODE);
                         if(v)
@@ -2952,7 +2886,7 @@ decode QUADRANT {
                         data &= ~uimm;
                         write = uimm != 0;
                     }}, IsUpdateVsstatusSd,IsSerializeAfter, IsNonSpeculative, No_OpClass);
-                    default:csrrci({{
+                    default: MatrixCSRDispatch::csrrci({{
                         Rd = data;
                         data &= ~uimm;
                         write = uimm != 0;

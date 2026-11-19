@@ -78,31 +78,17 @@ enum class VPUStatus
 
 class ISA : public BaseISA
 {
-  public:
-#if GEM5_ENABLE_MATRIX
-    static constexpr RegVal MatrixTokenCount = 32;
-    static constexpr RegVal MatrixRowNum = 128;
-    static constexpr RegVal MatrixTrLenE8Max = 64;
-    static constexpr RegVal MatrixTrLenE16Max = 32;
-    static constexpr RegVal MatrixAccE32Max = 128;
-    static constexpr RegVal MatrixSewE8 = 0;
-    static constexpr RegVal MatrixSewE16 = 1;
-    static constexpr RegVal MatrixSewE32 = 2;
-#endif
-
   protected:
     std::vector<RegVal> miscRegFile;
+    static void validateLegacyMatrixCheckpoint(CheckpointIn &cp);
 #if GEM5_ENABLE_MATRIX
-    RegVal matrixXmxrm = 0;
-    RegVal matrixXmsat = 0;
-    RegVal matrixXmfflags = 0;
-    RegVal matrixXmfrm = 0;
-    RegVal matrixXmsaten = 0;
-    RegVal matrixTileM = 0;
-    RegVal matrixTileK = 0;
-    RegVal matrixTileN = 0;
+    bool matrixEnabled = false;
     std::vector<RegVal> matrixTokens;
+    void resetMatrixState();
     bool readMatrixMiscReg(int misc_reg, RegVal &val) const;
+    bool writeMatrixMiscReg(int misc_reg, RegVal val);
+    void serializeMatrixState(CheckpointOut &cp) const;
+    void unserializeMatrixState(CheckpointIn &cp);
 #endif
 
   public:
@@ -110,11 +96,11 @@ class ISA : public BaseISA
 
     void clear();
 #if GEM5_ENABLE_MATRIX
-    void useNonMatrixRegClasses();
+    void setMatrixEnabled(bool enable);
+    bool isMatrixEnabled() const { return matrixEnabled; }
     void resetMatrixToken(RegVal token_idx);
     void releaseMatrixToken(RegVal token_idx);
     bool matrixTokenReady(RegVal token_idx, RegVal threshold) const;
-    RegVal matrixTokenValue(RegVal token_idx) const;
 #endif
 
     PCStateBase *
@@ -146,9 +132,6 @@ class ISA : public BaseISA
     void unserialize(CheckpointIn &cp) override;
 
     ISA(const Params &p);
-#if GEM5_ENABLE_MATRIX
-    void resetMatrixState();
-#endif
 
     void handleLockedRead(const RequestPtr &req) override;
 

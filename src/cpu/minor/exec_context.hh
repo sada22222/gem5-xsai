@@ -56,11 +56,6 @@
 #include "debug/MinorExecute.hh"
 #include "mem/request.hh"
 
-#if GEM5_ENABLE_MATRIX
-#include "arch/riscv/regs/misc.hh"
-
-#endif
-
 namespace gem5
 {
 
@@ -259,13 +254,6 @@ class ExecContext : public gem5::ExecContext
     {
         return thread.readMiscRegNoEffect(misc_reg);
     }
-
-#if GEM5_ENABLE_MATRIX
-    RegVal readMatrixConfig(unsigned index) override
-    {
-        return readMiscReg(RiscvISA::MISCREG_MCFG0 + index);
-    }
-#endif
 
     RegVal
     readMiscReg(int misc_reg) override

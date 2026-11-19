@@ -108,15 +108,21 @@
 
 #include "cpu/o3/matrix_pipeline.hh"
 
+#include <algorithm>
+#include <cassert>
 #include <utility>
 
 #include "arch/riscv/faults.hh"
-#include "arch/riscv/insts/static_inst.hh"
+#include "arch/riscv/matrix.hh"
 #include "base/logging.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
+#include "cpu/o3/iew.hh"
+#include "cpu/o3/rename.hh"
 #include "cpu/o3/rob.hh"
+#include "debug/Commit.hh"
 #include "matrix/MatrixTypes.hh"
+#include "params/BaseO3CPU.hh"
 
 namespace gem5
 {
@@ -125,23 +131,87 @@ namespace o3
 {
 
 void
+IEW::initMatrix(const BaseO3CPUParams &params)
+{
+    if (params.enableMatrixBackend) {
+        matrixMem = std::make_unique<MlsUnit>(cpu, params);
+    }
+}
+
+bool
+IEW::needsScalarLsqReservation(ThreadID tid) const
+{
+    if (!enableDispatchStage) {
+        return !cpu->getRename()->onlyMatrixMemToRename(tid);
+    }
+
+    // With independent DQs, only their heads and the rename buffer head
+    // can compete for scalar LSQ slots this cycle.
+    const auto uses_scalar_lsq = [](const DynInstPtr &inst) {
+        return inst->opClass() != MatrixMemOp && inst->isMemRef() &&
+               (inst->isAtomic() || inst->isLoad() || inst->isStore());
+    };
+    if (!fixedbuffer[tid].empty() && uses_scalar_lsq(fixedbuffer[tid].front())) {
+        return true;
+    }
+    for (const auto &queue : dispQue) {
+        if (!queue.empty() && queue.front()->threadNumber == tid &&
+            uses_scalar_lsq(queue.front())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+Rename::onlyMatrixMemToRename(ThreadID tid) const
+{
+    // IEW runs before Rename::moveInstsToBuffer(). Include this cycle's
+    // decode input in the group which uses the LSQ reservation.
+    if (fromCommit->commitInfo[tid].squash) {
+        return false;
+    }
+    unsigned count = 0;
+    const auto check = [&](const DynInstPtr &inst) {
+        if (inst->threadNumber == tid && !inst->isSquashed()) {
+            if (inst->opClass() != MatrixMemOp) {
+                return false;
+            }
+            ++count;
+        }
+        return true;
+    };
+    for (const auto &inst : fixedbuffer[tid]) {
+        if (!check(inst)) {
+            return false;
+        }
+        if (count == renameWidth) {
+            return true;
+        }
+    }
+    for (int i = 0; i < fromDecode->size && count < renameWidth; ++i) {
+        const auto &inst = fromDecode->insts[i];
+        if (!localSquashVer[tid].largerThan(inst->getVersion()) &&
+            !check(inst)) {
+            return false;
+        }
+    }
+    return count != 0;
+}
+
+void
 DynInst::initMatrixInstInfo()
 {
     if (!cpu->isMatrixBackendEnabled()) {
         return;
     }
-    auto *riscv_inst =
-        dynamic_cast<const RiscvISA::RiscvStaticInst *>(staticInst.get());
-    if (!riscv_inst) {
-        return;
+    if (const auto *inst = dynamic_cast<const RiscvISA::MatrixStaticInst *>(
+            staticInst.get())) {
+        matrixState.matrixInst = inst->matrixStaticInfo();
+    } else if (const auto *inst = dynamic_cast<const RiscvISA::MatrixCSROp *>(
+                   staticInst.get())) {
+        matrixState.matrixInst = inst->matrixStaticInfo();
     }
-
-    const auto &static_info = riscv_inst->matrixStaticInfo();
-    if (!static_info.valid) {
-        return;
-    }
-
-    matrixState.matrixInst = static_info;
 }
 
 void
@@ -160,9 +230,9 @@ DynInst::freezeMatrixConfig()
     }
     const auto raw = matrixState.config[info.rd & 7];
     const unsigned type = raw & 0xff;
-    info.lsuWidths = type == 4 ? 2 : type == 9 ? 1 : 0;
-    info.lsuAccessSize = 1U << info.lsuWidths;
-    info.lsuElemKind = type == 4 ? RiscvISA::MatrixElemKind::Int32 :
+    matrixState.lsuWidths = type == 4 ? 2 : type == 9 ? 1 : 0;
+    matrixState.lsuAccessSize = 1U << matrixState.lsuWidths;
+    matrixState.lsuElemKind = type == 4 ? RiscvISA::MatrixElemKind::Int32 :
         type == 9 ? RiscvISA::MatrixElemKind::Fp16 :
         (type == 2 || type == 3) ? RiscvISA::MatrixElemKind::Int8 :
         RiscvISA::MatrixElemKind::None;
@@ -190,31 +260,56 @@ bool
 DynInst::stageMatrixTokenReset(RegVal token_idx)
 {
     matrixState.stagedMatrixTokenReset = token_idx;
-    matrixState.stagedMatrixTokenResetValid = true;
     return true;
-}
-
-bool
-DynInst::stageMatrixTokenRelease(RegVal token_idx)
-{
-    panic("Legacy stageMatrixTokenRelease is unsupported; "
-          "matrix release token must be updated from backend completion.");
 }
 
 bool
 DynInst::readStagedMatrixTokenReady(RegVal token_idx, RegVal threshold,
                                   bool &ready)
 {
-    ready = cpu->matrixShadowTokenReady(threadNumber, token_idx,
-                                       threshold);
+    ready = cpu->matrixTokenReady(threadNumber, token_idx, threshold);
     return true;
+}
+
+bool
+ROB::canAllocateMatrixAmu(ThreadID tid,
+    const boost::circular_buffer<DynInstPtr> &insts, unsigned rename_width)
+{
+    if (!matrixAmuBuffers) {
+        return true;
+    }
+    // The AMU tracks individual instructions, including members of a ROB group.
+    const unsigned count = std::min<unsigned>(insts.size(), rename_width);
+    unsigned demand = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &inst = insts[i];
+        if (shouldTrackMatrixAmu(inst) && !inst->isSquashed()) {
+            ++demand;
+        }
+    }
+    const unsigned available = matrixAmuBuffers[tid].numFreeEntries();
+    DPRINTF(Commit, "Thread %i: AMU shadowFree %u shadowDemand %u\n",
+            tid, available, demand);
+    return available >= demand;
+}
+
+void
+ROB::issueMatrixAmu()
+{
+    if (cpu->isMatrixBackendEnabled()) {
+        for (ThreadID tid : *activeThreads) {
+            if (cpu->tryIssueMatrixAmu(tid, matrixAmuBuffers[tid])) {
+                break;
+            }
+        }
+    }
 }
 
 bool
 ROB::shouldTrackMatrixAmu(const DynInstPtr &inst) const
 {
     return cpu->isMatrixBackendEnabled() && inst && inst->isMatrixInst() &&
-           inst->matrixNeedAmuCtrl();
+           inst->matrixData().matrixNeedAmuCtrl();
 }
 
 void
@@ -234,7 +329,7 @@ ROB::noteMatrixAmuWriteback(const DynInstPtr &inst)
         return;
     }
 
-    const auto &request = inst->matrixRequest();
+    const auto &request = inst->matrixData().request;
     if (inst->getFault() == NoFault && request &&
         matrix::validateMatrixRequest(*request) !=
             matrix::MatrixRequestError::None) {
@@ -259,24 +354,6 @@ ROB::noteMatrixAmuCommit(const DynInstPtr &inst)
 
     matrixAmuBuffers[inst->threadNumber].noteCommit(
         inst->seqNum);
-}
-
-bool
-ROB::tryIssueMatrixAmuEntry(ThreadID tid)
-{
-    if (!cpu->isMatrixBackendEnabled()) {
-        return false;
-    }
-    return cpu->tryIssueMatrixAmu(tid, matrixAmuBuffers[tid]);
-}
-
-unsigned
-ROB::numFreeMatrixAmuEntries(ThreadID tid)
-{
-    if (!cpu->isMatrixBackendEnabled()) {
-        return matrixAmuBufferEntries;
-    }
-    return matrixAmuBuffers[tid].numFreeEntries();
 }
 
 void

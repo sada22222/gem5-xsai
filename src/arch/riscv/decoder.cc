@@ -32,6 +32,7 @@
 #include <unordered_map>
 
 #include "arch/riscv/insts/vector_scalar.hh"
+#include "arch/riscv/isa.hh"
 #include "arch/riscv/types.hh"
 #include "base/bitfield.hh"
 #include "debug/Decode.hh"
@@ -43,6 +44,21 @@ namespace RiscvISA
 {
 
 GenericISA::BasicDecodeCache<Decoder, ExtMachInst> Decoder::defaultCache;
+
+Decoder::Decoder(const RiscvDecoderParams &p)
+    : InstDecoder(p, &machInst),
+      vectorReductionTree(p.vectorReductionTree),
+      vectorReductionOldVdControl(p.vectorReductionOldVdControl),
+      vectorFloatMAClass(p.vectorFloatMAClass),
+      vlenbReadOverlap(p.vlenbReadOverlap),
+      vectorScalarHelpers(p.vectorScalarHelpers),
+      vectorKeepVlVf(p.vectorKeepVlVf)
+#if GEM5_ENABLE_MATRIX
+    , isa(static_cast<const ISA *>(p.isa))
+#endif
+{
+    reset();
+}
 
 void Decoder::reset()
 {
@@ -121,6 +137,10 @@ Decoder::decode(PCStateBase &_next_pc)
         next_pc.compressed(false);
     }
 
+#if GEM5_ENABLE_MATRIX
+    // Include the ISA capability in the shared decode-cache key.
+    emi.matrixEnabled = isa && isa->isMatrixEnabled();
+#endif
     emi.vtype8 = this->machVtype & 0xff;
     emi.vill = this->machVtype.vill;
     emi.vectorReductionTree = vectorReductionTree;

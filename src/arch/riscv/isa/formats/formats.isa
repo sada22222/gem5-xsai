@@ -36,7 +36,7 @@
 ##include "mem.isa"
 ##include "fp.isa"
 ##include "amo.isa"
-##include "matrix_conf.isa"
+##include "../matrix/formats.isa"
 
 // Include formats for nonstandard extensions
 ##include "compressed.isa"

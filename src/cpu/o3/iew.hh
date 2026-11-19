@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <queue>
 #include <set>
 #include <tuple>
@@ -388,9 +389,7 @@ class IEW
     void squashDelayedVectorMemCompletions(ThreadID tid);
 
     bool checkSerialize(const DynInstPtr& inst);
-#if GEM5_ENABLE_MATRIX
-    bool threadNeedsScalarLsq(ThreadID tid) const;
-#endif
+
 
     /** Processes inputs and changes state accordingly. */
     void checkSquash();
@@ -497,6 +496,11 @@ class IEW
     CPU *cpu;
 
     Scheduler* scheduler;
+#if GEM5_ENABLE_MATRIX
+    void initMatrix(const BaseO3CPUParams &params);
+    bool needsScalarLsqReservation(ThreadID tid) const;
+    std::unique_ptr<MlsUnit> matrixMem;
+#endif
 
     /** Records if IEW has written to the time buffer this cycle, so that the
      * CPU can deschedule itself if there is no activity.

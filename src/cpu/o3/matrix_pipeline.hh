@@ -92,13 +92,24 @@ struct MatrixDynInstState
     bool configFrozen = false;
     std::array<RegVal, 8> config = {};
     InstInfo matrixInst;
+    uint8_t lsuWidths = 0;
+    RiscvISA::MatrixElemKind lsuElemKind = RiscvISA::MatrixElemKind::None;
+    uint8_t lsuAccessSize = 0;
     std::optional<matrix::CuteRequest> request;
-    unsigned matrixMlsqSlot = 0;
-    bool matrixMlsqSlotValid = false;
-    unsigned matrixMlsReplaySlot = 0;
-    bool matrixMlsReplaySlotValid = false;
-    bool stagedMatrixTokenResetValid = false;
-    RegVal stagedMatrixTokenReset = 0;
+    std::optional<unsigned> mlsqSlot;
+    std::optional<unsigned> replaySlot;
+    std::optional<RegVal> stagedMatrixTokenReset;
+
+    bool matrixNeedAmuCtrl() const
+    {
+        return matrixInst.valid &&
+               matrixInst.needAmuCtrlCandidate;
+    }
+    void clearMatrixPayload()
+    {
+        request.reset();
+        stagedMatrixTokenReset.reset();
+    }
 };
 
 class MatrixAmuBuffer

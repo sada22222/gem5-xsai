@@ -388,8 +388,7 @@ class CPU : public BaseCPU
     bool isMatrixBackendEnabled() const { return enableMatrixBackend; }
     void commitMatrixResetToken(
         ThreadID tid, RegVal token_idx, InstSeqNum seq_num);
-    bool matrixShadowTokenReady(ThreadID tid, RegVal token_idx,
-                                RegVal threshold) const;
+    bool matrixTokenReady(ThreadID tid, RegVal token, RegVal threshold) const;
     void commitMatrixReleaseToken(
         ThreadID tid, RegVal token_idx, InstSeqNum seq_num);
     bool tryIssueMatrixAmu(ThreadID tid, MatrixAmuBuffer &buffer);
@@ -402,7 +401,11 @@ class CPU : public BaseCPU
     void finishMatrixDifftest();
     bool matrixHasLiveState() const;
     bool matrixHasPendingWork() const;
-    void syncMatrixTokens();
+    void readMatrixRegs(ThreadID tid);
+    void checkMatrixCheckpoint(ThreadID tid) const;
+    void checkMatrixDrain() const;
+    void checkMatrixSwitchOut() const;
+    void commitMatrixResetToken(const DynInstPtr &inst);
 #endif
 
     RegVal getReg(PhysRegIdPtr phys_reg);

@@ -96,45 +96,6 @@ checkedVectorMergeReserve(unsigned entries, unsigned reserve)
 
 } // anonymous namespace
 
-#if GEM5_ENABLE_MATRIX
-namespace
-{
-
-bool
-isMatrixIntOpClass(OpClass op_class)
-{
-    return op_class == MatrixIntOp || op_class == MatrixReleaseOp ||
-           op_class == MatrixSyncOp;
-}
-
-bool
-isMatrixFvOpClass(OpClass op_class)
-{
-    return op_class == MatrixCsrOp || op_class == MatrixMmaOp ||
-           op_class == MatrixArithOp;
-}
-
-bool
-isMatrixMemOpClass(OpClass op_class)
-{
-    return op_class == MatrixMemOp;
-}
-
-bool
-isMatrixMemInst(const DynInstPtr &inst)
-{
-    return inst && isMatrixMemOpClass(inst->opClass());
-}
-
-bool
-usesScalarLsqPath(const DynInstPtr &inst)
-{
-    return inst && inst->isMemRef() && !isMatrixMemInst(inst);
-}
-
-} // namespace
-
-#endif
 IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
     : dqSize(params.numDQEntries),
       issueToExecQueue(params.backComSize, params.forwardComSize),
@@ -230,6 +191,9 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
     skidBufferMax = (renameToIEWDelay + 1) * params.renameWidth * 2;
 
     dispatchStalls.resize(renameWidth, StallReason::NoStall);
+#if GEM5_ENABLE_MATRIX
+    initMatrix(params);
+#endif
 
     if (valuePred) {
         valuePred->setLatePredictReadyCallback(
@@ -1068,7 +1032,9 @@ IEW::squash(ThreadID tid)
     squashDelayedVectorMemCompletions(tid);
     squashVectorMerge(tid, fromCommit->commitInfo[tid].doneSeqNum);
 #if GEM5_ENABLE_MATRIX
-    ldstQueue.squashMatrixMem(tid, fromCommit->commitInfo[tid].doneSeqNum);
+    if (matrixMem) {
+        matrixMem->squash(tid, fromCommit->commitInfo[tid].doneSeqNum);
+    }
 #endif
     updatedQueues = true;
 
@@ -1957,30 +1923,6 @@ IEW::canInsertLDSTQue(ThreadID tid)
     return false;
 }
 
-#if GEM5_ENABLE_MATRIX
-bool
-IEW::threadNeedsScalarLsq(ThreadID tid) const
-{
-    auto needs_scalar_lsq = [](const DynInstPtr &inst) {
-        return usesScalarLsqPath(inst) &&
-               (inst->isAtomic() || inst->isLoad() || inst->isStore());
-    };
-
-    if (!fixedbuffer[tid].empty() && needs_scalar_lsq(fixedbuffer[tid].front())) {
-        return true;
-    }
-
-    for (const auto &queue : dispQue) {
-        if (!queue.empty() && queue.front()->threadNumber == tid &&
-            needs_scalar_lsq(queue.front())) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-#endif
 void
 IEW::setDispatchAgeCtr(const DynInstPtr& inst, int dispatch_pos)
 {
@@ -2071,17 +2013,15 @@ IEW::dispatchInsts()
         iew_info.robCount = rob->getThreadEntries(i);
         iew_info.iqCount = scheduler->getIQInsts(i);
 
-#if GEM5_ENABLE_MATRIX
-        const bool can_insert_ldst = canInsertLDSTQue(i);
-        const bool needs_scalar_lsq = !cpu->isMatrixBackendEnabled() ||
-            threadNeedsScalarLsq(i);
-        bool ldst_block = needs_scalar_lsq && !can_insert_ldst;
-#else
         bool ldst_block = !canInsertLDSTQue(i);
+#if GEM5_ENABLE_MATRIX
+        if (ldst_block && matrixMem) {
+            ldst_block = needsScalarLsqReservation(i);
+        }
 #endif
         bool rename_block = stallSig->blockIEW[i] || ldst_block;
-        // Scalar LSQ reservation gates new rename input, but the already
-        // buffered tail must still drain through per-instruction queue checks.
+        // LDST queue reservation gates new rename input, but the already
+        // buffered tail must still drain through per-instruction LSQ checks.
         bool active = !stallSig->blockIEW[i] && !fixedbuffer[i].empty();
         StallReason block_reason = StallReason::NoStall;
         if (stallSig->blockIEW[i]) {
@@ -2225,28 +2165,19 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
         }
 
 #if GEM5_ENABLE_MATRIX
-        if (isMatrixMemInst(inst) && !ldstQueue.canAllocateMatrixMem(tid)) {
-            DPRINTF(IEW, "[tid:%i] Dispatch: MLSQ has become full.\n", tid);
-
-            iewStats.stallEvents[LSQFull]++;
+        if (matrixMem && inst->opClass() == MatrixMemOp &&
+            !matrixMem->canAllocate(tid)) {
+            ++iewStats.stallEvents[LSQFull];
             ++iewStats.lsqFullEvents;
             dispatch_stalls.push(checkDispatchStall(tid, NumDQ, inst, disp_seq));
-            breakDispatch = dispatch_stalls.back();
-            blockReason = breakDispatch;
+            blockReason = breakDispatch = dispatch_stalls.back();
             break;
         }
-
 #endif
+
         // Check LSQ if inst is LD/ST
-#if GEM5_ENABLE_MATRIX
-        if (usesScalarLsqPath(inst) &&
-            ((inst->isAtomic() && ldstQueue.sqFull(tid)) ||
-             (inst->isLoad() && ldstQueue.lqFull(tid)) ||
-             (inst->isStore() && ldstQueue.sqFull(tid)))) {
-#else
         if ((inst->isAtomic() && ldstQueue.sqFull(tid)) || (inst->isLoad() && ldstQueue.lqFull(tid)) ||
             (inst->isStore() && ldstQueue.sqFull(tid))) {
-#endif
             if (auto *dip = cpu->getDip()) {
                 dip->block(inst, inst->isLoad() ? Dip::LDQ : Dip::STQ);
             }
@@ -2294,26 +2225,18 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
             inst->clearHtmTransactionalState();
         }
 
+#if GEM5_ENABLE_MATRIX
+        if (matrixMem && inst->opClass() == MatrixMemOp) {
+            panic_if(!matrixMem->allocate(inst), "MLSQ allocation failed");
+        }
+#endif
         setDispatchAgeCtr(inst, dispatch_offset + dispatched);
 
         if (!inst->isNop() && !inst->isEliminated()) {
             scheduler->addProducer(inst);
         }
 
-#if GEM5_ENABLE_MATRIX
-        if (isMatrixMemInst(inst)) {
-            DPRINTF(IEW,
-                    "[tid:%i] Dispatch: Matrix memory instruction "
-                    "bypassing scalar LSQ alloc path.\n",
-                    tid);
-            panic_if(!ldstQueue.allocateMatrixMemEntry(inst),
-                     "[tid:%i] MLSQ alloc failed after canAccept [sn:%llu]",
-                     tid, inst->seqNum);
-            add_to_iq = true;
-        } else if (inst->isAtomic()) {
-#else
         if (inst->isAtomic()) {
-#endif
             DPRINTF(IEW,
                     "[tid:%i] Dispatch: Memory instruction "
                     "encountered, adding to LSQ.\n",
@@ -2492,19 +2415,17 @@ IEW::classifyInstToDispQue(ThreadID tid, unsigned max_insts,
             }
 
 #if GEM5_ENABLE_MATRIX
-            if (isMatrixMemInst(inst) &&
-                !ldstQueue.hasMatrixMemEntry(inst) &&
-                !ldstQueue.canAllocateMatrixMem(tid)) {
-                DPRINTF(IEW, "[tid:%i] Dispatch: MLSQ has become full.\n", tid);
-                iewStats.stallEvents[LSQFull]++;
+            // Reserve in program order, before dispatch queues can reorder.
+            if (matrixMem && inst->opClass() == MatrixMemOp &&
+                !matrixMem->allocate(inst)) {
+                ++iewStats.stallEvents[LSQFull];
                 ++iewStats.lsqFullEvents;
                 dispatch_stalls.push(checkDispatchStall(tid, id, inst, -1));
-                breakDispatch = dispatch_stalls.back();
-                blockReason = breakDispatch;
+                blockReason = breakDispatch = dispatch_stalls.back();
                 break;
             }
-
 #endif
+
             // hardware transactional memory
             // CPU needs to track transactional state in program order.
             const int numHtmStarts = ldstQueue.numHtmStarts(tid);
@@ -2534,13 +2455,6 @@ IEW::classifyInstToDispQue(ThreadID tid, unsigned max_insts,
             if (!inst->isNop() && !inst->isInstPrefetch()) {
                 ++iewStats.dispatchedOps[tid];
             }
-#if GEM5_ENABLE_MATRIX
-            if (isMatrixMemInst(inst) && !ldstQueue.hasMatrixMemEntry(inst)) {
-                panic_if(!ldstQueue.allocateMatrixMemEntry(inst),
-                         "[tid:%i] MLSQ alloc failed after canAccept [sn:%llu]",
-                         tid, inst->seqNum);
-            }
-#endif
             dispQue[id].push_back(inst);
             if (auto *dip = cpu->getDip()) {
                 dip->dispatch(inst);
@@ -2655,29 +2569,10 @@ IEW::dispatchInstFromDispQue()
                 break;
             }
 
-#if GEM5_ENABLE_MATRIX
-            if (isMatrixMemInst(inst) &&
-                !ldstQueue.canAllocateMatrixMem(tid) &&
-                !ldstQueue.hasMatrixMemEntry(inst)) {
-                DPRINTF(IEW, "[tid:%i] Dispatch: MLSQ has become full.\n", tid);
-
-                iewStats.stallEvents[LSQFull]++;
-                ++iewStats.lsqFullEvents;
-                break;
-            }
-
-#endif
             // Check LSQ if inst is LD/ST
-#if GEM5_ENABLE_MATRIX
-            if (usesScalarLsqPath(inst) &&
-                ((inst->isAtomic() && ldstQueue.sqFull(tid)) ||
-                 (inst->isLoad() && ldstQueue.lqFull(tid)) ||
-                 (inst->isStore() && ldstQueue.sqFull(tid)))) {
-#else
             if ((inst->isAtomic() && ldstQueue.sqFull(tid)) ||
                 (inst->isLoad() && ldstQueue.lqFull(tid)) ||
                 (inst->isStore() && ldstQueue.sqFull(tid))) {
-#endif
                 if (cpu->getTea() && (inst->isStore() || inst->isAtomic()) &&
                     (rob->isEmpty(tid) || rob->readHeadInst(tid) == inst)) {
                     inst->teaSetEvent(TeaEvent::DR_SQ);
@@ -2693,20 +2588,7 @@ IEW::dispatchInstFromDispQue()
 
             bool add_to_iq = false;
             // Otherwise issue the instruction just fine.
-#if GEM5_ENABLE_MATRIX
-            if (isMatrixMemInst(inst)) {
-                DPRINTF(IEW,
-                        "[tid:%i] Dispatch: Matrix memory instruction "
-                        "bypassing scalar LSQ alloc path.\n",
-                        tid);
-                panic_if(!ldstQueue.hasMatrixMemEntry(inst),
-                         "[tid:%i] MLSQ entry missing at IQ dispatch [sn:%llu]",
-                         tid, inst->seqNum);
-                add_to_iq = true;
-            } else if (inst->isAtomic()) {
-#else
             if (inst->isAtomic()) {
-#endif
                 DPRINTF(IEW, "[tid:%i] Dispatch: Memory instruction "
                         "encountered, adding to LSQ.\n", tid);
 
@@ -3022,33 +2904,15 @@ IEW::executeInsts()
 
         Fault fault = NoFault;
 
+#if GEM5_ENABLE_MATRIX
+        if (inst->matrixData().matrixNeedAmuCtrl()) {
+            inst->matrixData().clearMatrixPayload();
+        }
+#endif
         // Execute instruction.
         // Note that if the instruction faults, it will be handled
         // at the commit stage.
-#if GEM5_ENABLE_MATRIX
-        if (isMatrixMemInst(inst)) {
-            DPRINTF(IEW,
-                    "Execute: Routing matrix memory reference to "
-                    "MlsUnit stage-D pipeline.\n");
-            if (inst->isMatrixInst() && inst->matrixNeedAmuCtrl()) {
-                inst->clearMatrixPayload();
-            }
-            auto matrix_result = ldstQueue.issueMatrixMem(inst);
-            if (!matrix_result.needReplay && inst->getFault() == NoFault) {
-                notifyExecuted(inst);
-            }
-            if (!matrix_result.needReplay) {
-                inst->setExecuted();
-                readyToFinish(inst);
-            } else {
-                DPRINTF(IEW,
-                        "Matrix replay armed [tid:%i] [sn:%llu].\n",
-                        inst->threadNumber, inst->seqNum);
-            }
-        } else if (inst->isMemRef()) {
-#else
         if (inst->isMemRef()) {
-#endif
             DPRINTF(IEW, "Execute: Calculating address for memory "
                     "reference.\n");
 
@@ -3080,6 +2944,16 @@ IEW::executeInsts()
                 panic("Unexpected memory type!\n");
             }
 
+#if GEM5_ENABLE_MATRIX
+        } else if (matrixMem && inst->opClass() == MatrixMemOp) {
+            if (!matrixMem->issue(inst)) {
+                if (inst->getFault() == NoFault) {
+                    notifyExecuted(inst);
+                }
+                inst->setExecuted();
+                readyToFinish(inst);
+            }
+#endif
         } else {
             // If the instruction has already faulted, then skip executing it.
             // Such case can happen when it faulted during ITLB translation.
@@ -3090,11 +2964,6 @@ IEW::executeInsts()
                     !scheduler->fpExecutionReady(inst)) {
                     continue;
                 }
-#if GEM5_ENABLE_MATRIX
-                if (inst->isMatrixInst() && inst->matrixNeedAmuCtrl()) {
-                    inst->clearMatrixPayload();
-                }
-#endif
                 inst->execute();
                 if (!inst->readPredicate())
                     inst->forwardOldRegs();
@@ -3365,7 +3234,9 @@ IEW::tick()
         writebackInsts();
     }
 #if GEM5_ENABLE_MATRIX
-    ldstQueue.scheduleMatrixMemReplay();
+    if (matrixMem) {
+        matrixMem->scheduleReplay(*activeThreads);
+    }
 #endif
     scheduler->issueAndSelect();
 
@@ -3414,8 +3285,10 @@ IEW::tick()
 
             instQueue.commit(fromCommit->commitInfo[tid].doneSeqNum,tid);
 #if GEM5_ENABLE_MATRIX
-            ldstQueue.retireCommittedMatrixMem(
-                tid, fromCommit->commitInfo[tid].doneSeqNum);
+            if (matrixMem) {
+                matrixMem->retireCommitted(
+                    tid, fromCommit->commitInfo[tid].doneSeqNum);
+            }
 #endif
         }
 
@@ -3656,18 +3529,24 @@ IEW::DQType
 IEW::getInstDQType(const DynInstPtr &inst)
 {
 #if GEM5_ENABLE_MATRIX
-    if (isMatrixMemOpClass(inst->opClass())) {
-        return MemDQ;
-    }
-    if (isMatrixIntOpClass(inst->opClass())) {
-        return IntDQ;
-    }
-    if (isMatrixFvOpClass(inst->opClass())) {
-        return FVDQ;
+    if (inst->isMatrixInst()) {
+        switch (inst->opClass()) {
+          case MatrixMemOp:
+            return MemDQ;
+          case MatrixIntOp:
+          case MatrixReleaseOp:
+          case MatrixSyncOp:
+            return IntDQ;
+          case MatrixCsrOp:
+          case MatrixMmaOp:
+          case MatrixArithOp:
+            return FVDQ;
+          default:
+            break;
+        }
     }
 #endif
-    if (inst->isMemRef() || inst->isReadBarrier() || inst->isWriteBarrier() ||
-        inst->isNonSpeculative()) {
+    if (inst->isMemRef() || inst->isReadBarrier() || inst->isWriteBarrier() || inst->isNonSpeculative()) {
         return MemDQ;
     }
     // FIX: fcvt_s_w (Int2Fp) reads INT register, needs INT read port -> should go to IntDQ

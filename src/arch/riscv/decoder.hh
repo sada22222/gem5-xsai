@@ -36,6 +36,7 @@
 #include "arch/riscv/types.hh"
 #include "base/logging.hh"
 #include "base/types.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "cpu/static_inst.hh"
 #include "debug/Decode.hh"
 #include "params/RiscvDecoder.hh"
@@ -60,6 +61,9 @@ class Decoder : public InstDecoder
     const bool vectorScalarHelpers;
     const bool vectorKeepVlVf;
 
+#if GEM5_ENABLE_MATRIX
+    const ISA *isa;
+#endif
     bool vtypeReady = true;
     VTYPE machVtype;
 
@@ -75,17 +79,7 @@ class Decoder : public InstDecoder
     StaticInstPtr decode(ExtMachInst mach_inst, Addr addr);
 
   public:
-    Decoder(const RiscvDecoderParams &p)
-        : InstDecoder(p, &machInst),
-          vectorReductionTree(p.vectorReductionTree),
-          vectorReductionOldVdControl(p.vectorReductionOldVdControl),
-          vectorFloatMAClass(p.vectorFloatMAClass),
-          vlenbReadOverlap(p.vlenbReadOverlap),
-          vectorScalarHelpers(p.vectorScalarHelpers),
-          vectorKeepVlVf(p.vectorKeepVlVf)
-    {
-        reset();
-    }
+    Decoder(const RiscvDecoderParams &p);
 
     void reset() override;
 

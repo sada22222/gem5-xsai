@@ -30,7 +30,9 @@
 
 #include "arch/riscv/isa.hh"
 
+#include <algorithm>
 #include <ctime>
+#include <iterator>
 #include <set>
 #include <sstream>
 
@@ -249,7 +251,7 @@ namespace RiscvISA
     [MISCREG_XTLENB]        = "XTLENB",
     [MISCREG_XTRLENB]       = "XTRLENB",
     [MISCREG_XALENB]        = "XALENB",
-    [MISCREG_MTOK]          = "MTOK",
+    [MISCREG_MSYNC]         = "MSYNC",
     [MISCREG_MTILEM]        = "MTILEM",
     [MISCREG_MTILEN]        = "MTILEN",
     [MISCREG_MTILEK]        = "MTILEK",
@@ -300,19 +302,19 @@ namespace RiscvISA
     [MISCREG_HSTATEEN1]     = "HSTATEEN1",
     [MISCREG_HSTATEEN2]     = "HSTATEEN2",
     [MISCREG_HSTATEEN3]     = "HSTATEEN3",
+#if GEM5_ENABLE_MATRIX
+    [MISCREG_MCFG0]         = "MCFG0",
+    [MISCREG_MCFG1]         = "MCFG1",
+    [MISCREG_MCFG2]         = "MCFG2",
+    [MISCREG_MCFG3]         = "MCFG3",
+    [MISCREG_MCFG4]         = "MCFG4",
+    [MISCREG_MCFG5]         = "MCFG5",
+    [MISCREG_MCFG6]         = "MCFG6",
+    [MISCREG_MCFG7]         = "MCFG7",
+#endif
 
     [MISCREG_STIMECMP]      = "STIMECMP",
     [MISCREG_VSTIMECMP]     = "VSTIMECMP",
-#if GEM5_ENABLE_MATRIX
-    [MISCREG_MCFG0] = "MCFG0",
-    [MISCREG_MCFG1] = "MCFG1",
-    [MISCREG_MCFG2] = "MCFG2",
-    [MISCREG_MCFG3] = "MCFG3",
-    [MISCREG_MCFG4] = "MCFG4",
-    [MISCREG_MCFG5] = "MCFG5",
-    [MISCREG_MCFG6] = "MCFG6",
-    [MISCREG_MCFG7] = "MCFG7",
-#endif
     [MISCREG_FFLAGS_EXE]    = "FFLAGS_EXE",
 }};
 
@@ -363,7 +365,7 @@ ISA::copyRegsFrom(ThreadContext *src)
 #if GEM5_ENABLE_MATRIX
     for (int i = 0; i < 8; ++i) {
         setMiscRegNoEffect(MISCREG_MCFG0 + i,
-                          src->readMiscRegNoEffect(MISCREG_MCFG0 + i));
+                           src->readMiscRegNoEffect(MISCREG_MCFG0 + i));
     }
 #endif
     // Lastly copy PC/NPC
@@ -612,23 +614,6 @@ ISA::readMiscReg(int misc_reg)
             return VLENB;
         }
         break;
-#if GEM5_ENABLE_MATRIX
-      case MISCREG_XMCSR:
-      case MISCREG_XMXRM:
-      case MISCREG_XMSAT:
-      case MISCREG_XMFFLAGS:
-      case MISCREG_XMFRM:
-      case MISCREG_XMSATEN:
-      case MISCREG_XMISA:
-      case MISCREG_XTLENB:
-      case MISCREG_XTRLENB:
-      case MISCREG_XALENB:
-      case MISCREG_MTOK:
-      case MISCREG_MTILEM:
-      case MISCREG_MTILEN:
-      case MISCREG_MTILEK:
-        return readMiscRegNoEffect(misc_reg);
-#endif
       case MISCREG_VCSR:
         {
             return readMiscRegNoEffect(MISCREG_VXSAT) |
@@ -672,46 +657,8 @@ ISA::setMiscRegNoEffect(int misc_reg, RegVal val)
     DPRINTF(RiscvMisc, "Setting MiscReg %s (%d) to %#x.\n",
             MiscRegNames[misc_reg], misc_reg, val);
 #if GEM5_ENABLE_MATRIX
-    switch (misc_reg) {
-      case MISCREG_XMCSR:
-        matrixXmxrm = val & 0x3;
-        matrixXmsat = (val >> 2) & 0x1;
-        matrixXmfflags = (val >> 3) & 0x1f;
-        matrixXmfrm = (val >> 8) & 0x7;
-        matrixXmsaten = (val >> 11) & 0x1;
+    if (writeMatrixMiscReg(misc_reg, val)) {
         return;
-      case MISCREG_XMXRM:
-        matrixXmxrm = val & 0x3;
-        return;
-      case MISCREG_XMSAT:
-        matrixXmsat = val & 0x1;
-        return;
-      case MISCREG_XMFFLAGS:
-        matrixXmfflags = val & 0x1f;
-        return;
-      case MISCREG_XMFRM:
-        matrixXmfrm = val & 0x7;
-        return;
-      case MISCREG_XMSATEN:
-        matrixXmsaten = val & 0x1;
-        return;
-      case MISCREG_MTILEM:
-        matrixTileM = val;
-        return;
-      case MISCREG_MTILEN:
-        matrixTileN = val;
-        return;
-      case MISCREG_MTILEK:
-        matrixTileK = val;
-        return;
-      case MISCREG_XMISA:
-      case MISCREG_XTLENB:
-      case MISCREG_XTRLENB:
-      case MISCREG_XALENB:
-      case MISCREG_MTOK:
-        return;
-      default:
-        break;
     }
 #endif
     miscRegFile[misc_reg] = val;
@@ -964,8 +911,12 @@ ISA::setMiscReg(int misc_reg, RegVal val)
             {
                 // Match NEMU CSR semantics: only writable MSTATUS fields update.
                 auto cur = readMiscRegNoEffect(misc_reg);
-                STATUS mstatus =
-                    ((cur & ~(NEMU_MSTATUS_WMASK)) | (val & NEMU_MSTATUS_WMASK));
+                auto mask = NEMU_MSTATUS_WMASK;
+#if GEM5_ENABLE_MATRIX
+                if (matrixEnabled)
+                    mask |= NEMU_MSTATUS_WMASK_RV_AME;
+#endif
+                STATUS mstatus = (cur & ~mask) | (val & mask);
                 mstatus.sd = mstatus.fs == 0x3 || mstatus.vs == 0x3;
                 setMiscRegNoEffect(misc_reg, mstatus);
             }
@@ -1055,24 +1006,11 @@ ISA::setMiscReg(int misc_reg, RegVal val)
             }
             break;
 #if GEM5_ENABLE_MATRIX
-          case MISCREG_XMCSR:
-          case MISCREG_XMXRM:
-          case MISCREG_XMSAT:
-          case MISCREG_XMFFLAGS:
-          case MISCREG_XMFRM:
-          case MISCREG_XMSATEN:
-            setMiscRegNoEffect(misc_reg, val);
-            break;
           case MISCREG_XMISA:
           case MISCREG_XTLENB:
           case MISCREG_XTRLENB:
           case MISCREG_XALENB:
-          case MISCREG_MTOK:
-            break;
-          case MISCREG_MTILEM:
-          case MISCREG_MTILEN:
-          case MISCREG_MTILEK:
-            setMiscRegNoEffect(misc_reg, val);
+          case MISCREG_MSYNC:
             break;
 #endif
           case MISCREG_MIDELEG:
@@ -1103,21 +1041,55 @@ ISA::setMiscReg(int misc_reg, RegVal val)
     }
 }
 
+namespace
+{
+
+// xs-dev's ordinary RISC-V checkpoints also contained empty SE Matrix state.
+constexpr struct {
+    const char *name;
+    size_t count;
+} legacyMatrixFields[] = {
+    {"matrixTileM", 1}, {"matrixTileK", 1}, {"matrixTileN", 1},
+    {"matrixTileA", 8192}, {"matrixTileB", 8192}, {"matrixAcc", 16384},
+    {"matrixTokens", 32}
+};
+
+} // anonymous namespace
+
+void
+ISA::validateLegacyMatrixCheckpoint(CheckpointIn &cp)
+{
+    const auto &section = Serializable::currentSection();
+    if (std::none_of(std::begin(legacyMatrixFields), std::end(legacyMatrixFields),
+                     [&](const auto &field) {
+                         return cp.entryExists(section, field.name);
+                     })) {
+        return;
+    }
+    for (const auto &field : legacyMatrixFields) {
+        std::vector<int64_t> values;
+        arrayParamIn(cp, field.name, values);
+        fatal_if(values.size() != field.count,
+                 "Invalid legacy Matrix checkpoint field %s: got %zu values, "
+                 "expected %zu.", field.name, values.size(), field.count);
+        fatal_if(std::any_of(values.begin(), values.end(),
+                             [](int64_t value) { return value != 0; }),
+                 "Checkpoint contains live SE Matrix state in %s; the "
+                 "functional SE Matrix extension has been removed.", field.name);
+    }
+}
+
 void
 ISA::serialize(CheckpointOut &cp) const
 {
     DPRINTF(Checkpoint, "Serializing Riscv Misc Registers\n");
-    SERIALIZE_CONTAINER(miscRegFile);
 #if GEM5_ENABLE_MATRIX
-    SERIALIZE_SCALAR(matrixXmxrm);
-    SERIALIZE_SCALAR(matrixXmsat);
-    SERIALIZE_SCALAR(matrixXmfflags);
-    SERIALIZE_SCALAR(matrixXmfrm);
-    SERIALIZE_SCALAR(matrixXmsaten);
-    SERIALIZE_SCALAR(matrixTileM);
-    SERIALIZE_SCALAR(matrixTileK);
-    SERIALIZE_SCALAR(matrixTileN);
-    SERIALIZE_CONTAINER(matrixTokens);
+    serializeMatrixState(cp);
+#else
+    SERIALIZE_CONTAINER(miscRegFile);
+    for (const auto &field : legacyMatrixFields) {
+        arrayParamOut(cp, field.name, std::vector<int>(field.count, 0));
+    }
 #endif
 }
 
@@ -1126,8 +1098,16 @@ ISA::unserialize(CheckpointIn &cp)
 {
     DPRINTF(Checkpoint, "Unserializing Riscv Misc Registers\n");
     UNSERIALIZE_CONTAINER(miscRegFile);
-
+#if GEM5_ENABLE_MATRIX
+    unserializeMatrixState(cp);
+#else
     const size_t savedMiscRegCount = miscRegFile.size();
+    const auto &section = Serializable::currentSection();
+    fatal_if(savedMiscRegCount > NUM_MISCREGS ||
+             cp.entryExists(section, "matrix_checkpoint_version"),
+             "Incompatible RISC-V checkpoint register layout for this build "
+             "(%zu slots, maximum %u).", savedMiscRegCount,
+             unsigned(NUM_MISCREGS));
     if (savedMiscRegCount < NUM_MISCREGS)
         miscRegFile.resize(NUM_MISCREGS, 0);
 
@@ -1136,16 +1116,7 @@ ISA::unserialize(CheckpointIn &cp)
     if (savedMiscRegCount <= MISCREG_VSTIMECMP)
         miscRegFile[MISCREG_VSTIMECMP] = UINT64_MAX;
 
-#if GEM5_ENABLE_MATRIX
-    UNSERIALIZE_SCALAR(matrixXmxrm);
-    UNSERIALIZE_SCALAR(matrixXmsat);
-    UNSERIALIZE_SCALAR(matrixXmfflags);
-    UNSERIALIZE_SCALAR(matrixXmfrm);
-    UNSERIALIZE_SCALAR(matrixXmsaten);
-    UNSERIALIZE_SCALAR(matrixTileM);
-    UNSERIALIZE_SCALAR(matrixTileK);
-    UNSERIALIZE_SCALAR(matrixTileN);
-    UNSERIALIZE_CONTAINER(matrixTokens);
+    validateLegacyMatrixCheckpoint(cp);
 #endif
 }
 
@@ -1256,144 +1227,6 @@ ISA::updateTime(RegVal time)
     setMiscRegNoEffect(MISCREG_TIME, time);
     evaluateSstcTimers();
 }
-
-#if GEM5_ENABLE_MATRIX
-void
-ISA::useNonMatrixRegClasses()
-{
-    // This is an O3 construction hook, before any register files exist.
-    // Keep xs-dev's reserved RMisc slots for ordinary scalar/vector configs.
-    RegClasses classes;
-    for (const auto &reg_class : _regClasses) {
-        if (reg_class.type() == RMiscRegClass) {
-            classes.emplace_back(RMiscRegClass, 10, reg_class.debug(),
-                                 reg_class.regBytes());
-        } else {
-            classes.push_back(reg_class);
-        }
-    }
-    _regClasses.swap(classes);
-}
-
-namespace
-{
-
-constexpr RegVal MatrixXmisa = 0x2e6;
-constexpr RegVal MatrixXTLenB = 8192;
-constexpr RegVal MatrixXTRLenB = 64;
-constexpr RegVal MatrixXALenB = 65536;
-constexpr RegVal MatrixTokenCount = 32;
-
-inline RegVal
-packXmcsr(RegVal xmxrm, RegVal xmsat, RegVal xmfflags, RegVal xmfrm,
-          RegVal xmsaten)
-{
-    return (xmxrm & 0x3) |
-           ((xmsat & 0x1) << 2) |
-           ((xmfflags & 0x1f) << 3) |
-           ((xmfrm & 0x7) << 8) |
-           ((xmsaten & 0x1) << 11);
-}
-
-} // namespace
-
-void
-ISA::resetMatrixState()
-{
-    matrixXmxrm = 0;
-    matrixXmsat = 0;
-    matrixXmfflags = 0;
-    matrixXmfrm = 0;
-    matrixXmsaten = 0;
-    matrixTileM = 0;
-    matrixTileK = 0;
-    matrixTileN = 0;
-    matrixTokens.assign(MatrixTokenCount, 0);
-}
-
-void
-ISA::resetMatrixToken(RegVal token_idx)
-{
-    assert(token_idx < matrixTokens.size());
-    DPRINTF(RiscvMisc, "Reset matrix token %llu.\n", token_idx);
-    matrixTokens[token_idx] = 0;
-}
-
-void
-ISA::releaseMatrixToken(RegVal token_idx)
-{
-    assert(token_idx < matrixTokens.size());
-    matrixTokens[token_idx]++;
-    DPRINTF(RiscvMisc, "Release matrix token %llu -> %#x.\n",
-            token_idx, matrixTokens[token_idx]);
-}
-
-bool
-ISA::matrixTokenReady(RegVal token_idx, RegVal threshold) const
-{
-    assert(token_idx < matrixTokens.size());
-    return matrixTokens[token_idx] >= threshold;
-}
-
-RegVal
-ISA::matrixTokenValue(RegVal token_idx) const
-{
-    assert(token_idx < matrixTokens.size());
-    return matrixTokens[token_idx];
-}
-
-bool
-ISA::readMatrixMiscReg(int misc_reg, RegVal &val) const
-{
-    switch (misc_reg) {
-      case MISCREG_XMCSR:
-        val = packXmcsr(matrixXmxrm, matrixXmsat, matrixXmfflags,
-                        matrixXmfrm, matrixXmsaten);
-        return true;
-      case MISCREG_XMXRM:
-        val = matrixXmxrm;
-        return true;
-      case MISCREG_XMSAT:
-        val = matrixXmsat;
-        return true;
-      case MISCREG_XMFFLAGS:
-        val = matrixXmfflags;
-        return true;
-      case MISCREG_XMFRM:
-        val = matrixXmfrm;
-        return true;
-      case MISCREG_XMSATEN:
-        val = matrixXmsaten;
-        return true;
-      case MISCREG_XMISA:
-        val = MatrixXmisa;
-        return true;
-      case MISCREG_XTLENB:
-        val = MatrixXTLenB;
-        return true;
-      case MISCREG_XTRLENB:
-        val = MatrixXTRLenB;
-        return true;
-      case MISCREG_XALENB:
-        val = MatrixXALenB;
-        return true;
-      case MISCREG_MTOK:
-        val = MatrixTokenCount;
-        return true;
-      case MISCREG_MTILEM:
-        val = matrixTileM;
-        return true;
-      case MISCREG_MTILEN:
-        val = matrixTileN;
-        return true;
-      case MISCREG_MTILEK:
-        val = matrixTileK;
-        return true;
-      default:
-        return false;
-    }
-}
-#endif
 
 } // namespace RiscvISA
 } // namespace gem5
