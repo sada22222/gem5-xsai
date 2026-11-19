@@ -140,12 +140,10 @@ MATRIX_IMAGE=/absolute/path/to/nemu-compatible-workload.bin
 从 GEM5 仓库根目录运行：
 
 ```bash
-scons build/RISCV/gem5.opt --gold-linker -j64
+scons build/RISCV_MATRIX/gem5.opt --default=RISCV --enable-matrix --gold-linker -j8
 ```
 
-RISC-V 构建默认包含 Matrix 支持，无需 `--enable-matrix` 编译选项。运行时
-是否启用 Matrix 由预设配置决定；普通标量／向量预设不会因此自动启用后端。
-本系列沿用仓库的 DRAMsim3、Python 和编译器依赖准备方式。
+源码交付包的完整构建、普通运行和 difftest 命令见 [XSAI 快速开始](../../quickstart/README.md)。
 
 ## 5. GEM5 与 NEMU 联跑
 
@@ -158,7 +156,7 @@ MATRIX_OUT=build/matrix-run
 test -r "$MATRIX_IMAGE"
 test -r "$MATRIX_REF_SO"
 
-PYTHONHASHSEED=0 ./build/RISCV/gem5.opt --outdir="$MATRIX_OUT" \
+PYTHONHASHSEED=0 ./build/RISCV_MATRIX/gem5.opt --outdir="$MATRIX_OUT" \
   configs/example/kmhv2_matrix.py \
   --raw-cpt --generic-rv-cpt="$MATRIX_IMAGE" \
   --enable-difftest --difftest-ref-so="$MATRIX_REF_SO" \

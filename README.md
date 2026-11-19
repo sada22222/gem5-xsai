@@ -285,14 +285,9 @@ Press enter to continue, or ctrl-c to abort:
 
 ### Matrix support
 
-Matrix support is compiled into RISC-V builds. Runtime configuration controls
-whether a CPU uses the Matrix backend, memory path, response lane, and
-scheduler resources, so ordinary scalar/vector runs can use the same binary
-with Matrix disabled.
-
-For Matrix workloads, pass `--matrix` to `configs/example/kmhv2.py`,
-`kmhv3.py`, or `idealkmhv3.py`. Omitting `--matrix` keeps the Matrix runtime
-path disabled while preserving the ordinary scalar/vector resources.
+Build with `--enable-matrix` to run the XSAI preset. The source package
+includes DRAMsim3, a tile GEMM image, and the matching Matrix NEMU reference.
+See [XSAI build and run commands](quickstart/README.md).
 
 ## Run Gem5
 
