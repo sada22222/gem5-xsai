@@ -255,8 +255,27 @@ def addNoISAOptions(parser, configure_xiangshan=False):
                         help="use external port for SystemC TLM cosimulation")
 
 def addCommonOptions(parser, configure_xiangshan=False):
+    parser.add_argument('--xsai-vector-resources', action='store_true',
+                        help='Compatibility flag; KMHV2 Matrix now uses '
+                             'native KMHV3 vector IQ and FU resources')
+    parser.add_argument('--matrix-vector-fixed-timing', action='store_true',
+                        help='Apply configurable fixed vector preparation, '
+                             'issue and completion delays in KMHV2 Matrix')
+    parser.add_argument('--matrix-rtl-preset', choices=['legacy', 'xsai'],
+                        help='KMHV2 Matrix CPU preset (default: xsai, or '
+                             'legacy with --matrix-vector-fixed-timing)')
+
     # start by adding the base options that do not assume an ISA
     addNoISAOptions(parser,configure_xiangshan=configure_xiangshan)
+
+    parser.add_argument("--matrix", action="store_true",
+                        help="Configure the RISC-V Matrix backend and scheduler")
+    parser.add_argument("--matrix-rmw-acquire", type=int, choices=[0, 1],
+                        default=1, help="Acquire C-read write permission at L2")
+    parser.add_argument("--matrix-rmw-retention", type=int, choices=[0, 1],
+                        default=1, help="Retain eligible C-read blocks at L2")
+    parser.add_argument("--matrix-rmw-max-ways-per-set", type=int, default=-1,
+                        help="Retained ways per set; -1 selects bounded default")
 
     # system options
     parser.add_argument("--list-cpu-types",

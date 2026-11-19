@@ -53,6 +53,7 @@
 #include "arch/riscv/pcstate.hh"
 #include "base/output.hh"
 #include "base/stats/info.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "config/the_isa.hh"
 #include "cpu/checker/cpu.hh"
 #include "cpu/o3/bpu_update.hh"
@@ -72,6 +73,7 @@
 #include "debug/IEW.hh"
 #include "debug/O3PipeView.hh"
 #include "debug/Rename.hh"
+#include "debug/VectorFixedTiming.hh"
 #include "params/BaseO3CPU.hh"
 #include "sim/core.hh"
 
@@ -81,6 +83,58 @@ namespace gem5
 namespace o3
 {
 
+namespace
+{
+
+unsigned
+checkedVectorMergeReserve(unsigned entries, unsigned reserve)
+{
+    panic_if(entries && (reserve == 0 || reserve > entries),
+             "Vector merge oldest reserve must be in [1, entries] when enabled");
+    return entries ? reserve : 0;
+}
+
+} // anonymous namespace
+
+#if GEM5_ENABLE_MATRIX
+namespace
+{
+
+bool
+isMatrixIntOpClass(OpClass op_class)
+{
+    return op_class == MatrixIntOp || op_class == MatrixReleaseOp ||
+           op_class == MatrixSyncOp;
+}
+
+bool
+isMatrixFvOpClass(OpClass op_class)
+{
+    return op_class == MatrixCsrOp || op_class == MatrixMmaOp ||
+           op_class == MatrixArithOp;
+}
+
+bool
+isMatrixMemOpClass(OpClass op_class)
+{
+    return op_class == MatrixMemOp;
+}
+
+bool
+isMatrixMemInst(const DynInstPtr &inst)
+{
+    return inst && isMatrixMemOpClass(inst->opClass());
+}
+
+bool
+usesScalarLsqPath(const DynInstPtr &inst)
+{
+    return inst && inst->isMemRef() && !isMatrixMemInst(inst);
+}
+
+} // namespace
+
+#endif
 IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
     : dqSize(params.numDQEntries),
       issueToExecQueue(params.backComSize, params.forwardComSize),
@@ -104,6 +158,17 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       iewToCommitDelay(params.iewToCommitDelay),
       wbWidth(params.wbWidth),
       vectorMemCompletionDelay(params.vectorMemCompletionDelay),
+      vectorArithCompletionDelay(params.vectorArithCompletionDelay),
+      vectorMemResultToWritebackDelay(params.vectorMemResultToWritebackDelay),
+      vectorArithResultToWritebackDelay(params.vectorArithResultToWritebackDelay),
+      vectorUnitStrideLoadResponseDelay(params.vectorUnitStrideLoadResponseDelay),
+      vectorMergeBufferEntries(params.vectorMergeBufferEntries),
+      vectorMergeBufferOldestReserve(checkedVectorMergeReserve(
+          params.vectorMergeBufferEntries, params.vectorMergeBufferOldestReserve)),
+      vectorMergeBufferDelay(params.vectorMergeBufferDelay),
+      vectorMergeBufferWidth(params.vectorMergeBufferWidth),
+      vectorMergeBuffer(vectorMergeBufferEntries,
+                        vectorMergeBufferOldestReserve),
       smtLQBorrowDonorHoldCycles(params.smtLQBorrowDonorHoldCycles),
       smtSQBorrowDonorHoldCycles(params.smtSQBorrowDonorHoldCycles),
       lsqBorrowDonorSkipRenameGate(params.lsqBorrowDonorSkipRenameGate),
@@ -136,6 +201,12 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
     }
 
     _status = Active;
+    panic_if(vectorMergeBufferEntries && vectorMergeBufferWidth == 0,
+             "Vector merge buffer needs a nonzero completion width");
+    panic_if(vectorMergeBufferEntries &&
+             (vectorMemCompletionDelay != Cycles(0) ||
+              vectorUnitStrideLoadResponseDelay != Cycles(0)),
+             "Vector merge buffer cannot overlap legacy completion timers");
     exeStatus = Running;
     wbStatus = Idle;
 
@@ -241,6 +312,22 @@ IEW::IEWStats::IEWStats(CPU *cpu)
     executedInstStats(cpu),
     ADD_STAT(instsToCommit, statistics::units::Count::get(),
              "Cumulative count of insts sent to commit"),
+    ADD_STAT(vectorMergeAdmitted, statistics::units::Count::get(),
+             "Vector data uops reserving a merge entry"),
+    ADD_STAT(vectorMergeBlocked, statistics::units::Count::get(),
+             "Vector merge admission attempts blocked by capacity or headroom"),
+    ADD_STAT(vectorMergeHeadroomBlocked, statistics::units::Count::get(),
+             "Non-head merge grants blocked to retain LSQ-head capacity"),
+    ADD_STAT(vectorMergeOldestGrants, statistics::units::Count::get(),
+             "New merge reservations granted to actual thread LSQ heads"),
+    ADD_STAT(vectorMergeCompleted, statistics::units::Count::get(),
+             "Vector results released from merge staging"),
+    ADD_STAT(vectorMergeSquashed, statistics::units::Count::get(),
+             "Vector merge entries discarded on squash or reset"),
+    ADD_STAT(vectorMergeOccupancy, statistics::units::Count::get(),
+             "Sum of load and store merge occupancy per cycle"),
+    ADD_STAT(vectorMergeResidenceCycles, statistics::units::Cycle::get(),
+             "Total reservation-to-result cycles of completed merge entries"),
     ADD_STAT(writebackCount, statistics::units::Count::get(),
              "Cumulative count of insts written-back"),
     ADD_STAT(vectorMemCompletionDelayedInsts, statistics::units::Count::get(),
@@ -262,6 +349,26 @@ IEW::IEWStats::IEWStats(CPU *cpu)
              statistics::units::Count::get(),
              "Cumulative count of delayed vector memory completions dropped "
              "on squash"),
+    ADD_STAT(vectorArithCompletionDelayedInsts, statistics::units::Count::get(),
+             "Vector arithmetic completions delayed before IEW writeback"),
+    ADD_STAT(vectorArithCompletionDelayCycles, statistics::units::Cycle::get(),
+             "Cumulative cycles spent in vector arithmetic completion delay"),
+    ADD_STAT(vectorMemResultWritebackDelayedInsts, statistics::units::Count::get(),
+             "Vector memory results staged after bypass before WB admission"),
+    ADD_STAT(vectorArithResultWritebackDelayedInsts, statistics::units::Count::get(),
+             "Vector arithmetic results staged after bypass before WB admission"),
+    ADD_STAT(vectorResultWritebackDelayCycles, statistics::units::Cycle::get(),
+             "Cumulative result-ready to WB-eligible staging cycles"),
+    ADD_STAT(vectorUnitStrideLoadResponseDelayedInsts,
+             statistics::units::Count::get(),
+             "Successful unit-stride vector load responses delayed before result"),
+    ADD_STAT(vectorUnitStrideLoadResponseDelayCycles,
+             statistics::units::Cycle::get(),
+             "Cumulative unit-stride vector load response to result delay cycles"),
+    ADD_STAT(vectorArithCompletionQueueOccupancy, statistics::units::Count::get(),
+             "Sum of delayed vector arithmetic entries per IEW tick"),
+    ADD_STAT(vectorArithCompletionSquashedInsts, statistics::units::Count::get(),
+             "Delayed vector arithmetic completions dropped on squash"),
     ADD_STAT(producerInst, statistics::units::Count::get(),
              "Number of instructions producing a value"),
     ADD_STAT(consumerInst, statistics::units::Count::get(),
@@ -507,12 +614,19 @@ IEW::clearStates(ThreadID tid)
         unregisterLatePrediction(inst);
     }
 
+    scheduler->clearVectorVlsuFront(tid);
+    squashVectorMerge(tid, 0);
     for (auto it = delayedVectorMemCompletionQ.begin();
          it != delayedVectorMemCompletionQ.end();) {
-        const auto &inst = it->inst;
+        const auto &inst = it->second.inst;
         if (inst && inst->threadNumber == tid) {
             assert(delayedVectorMemCompletionCount[tid] > 0);
             --delayedVectorMemCompletionCount[tid];
+            delayedVectorCompletionSeqs.erase(inst->seqNum);
+            if (!isVectorMemCompletionDelayInst(inst)) {
+                assert(delayedVectorArithmeticCompletions > 0);
+                --delayedVectorArithmeticCompletions;
+            }
             it = delayedVectorMemCompletionQ.erase(it);
         } else {
             ++it;
@@ -851,6 +965,10 @@ IEW::isDrained() const
         DPRINTF(Drain, "Vector memory completion delay queue not drained.\n");
         return false;
     }
+    if (!vectorMergeBuffer.empty()) {
+        DPRINTF(Drain, "Vector merge buffer not drained.\n");
+        return false;
+    }
 
     for (int i=0;i<numThreads;i++) {
         if (!fixedbuffer[i].empty()) {
@@ -891,7 +1009,14 @@ IEW::takeOverFrom()
     instQueue.takeOverFrom();
     ldstQueue.takeOverFrom();
     delayedVectorMemCompletionQ.clear();
+    delayedVectorCompletionSeqs.clear();
+    delayedVectorArithmeticCompletions = 0;
     delayedVectorMemCompletionCount.fill(0);
+    for (ThreadID tid = 0; tid < numThreads; ++tid)
+        scheduler->clearVectorVlsuFront(tid);
+    vectorMergeBuffer.clear();
+    vectorMergePending.fill(0);
+    vectorMergeStartTicks.clear();
 
     startupStage();
     cpu->activityThisCycle();
@@ -941,6 +1066,10 @@ IEW::squash(ThreadID tid)
     // Tell the LDSTQ to start squashing.
     ldstQueue.squash(fromCommit->commitInfo[tid].doneSeqNum, tid);
     squashDelayedVectorMemCompletions(tid);
+    squashVectorMerge(tid, fromCommit->commitInfo[tid].doneSeqNum);
+#if GEM5_ENABLE_MATRIX
+    ldstQueue.squashMatrixMem(tid, fromCommit->commitInfo[tid].doneSeqNum);
+#endif
     updatedQueues = true;
 
     // Selectively remove only instructions younger than squash boundary
@@ -1210,12 +1339,173 @@ IEW::cacheUnblocked()
 void
 IEW::readyToFinish(const DynInstPtr& inst)
 {
+    if (vectorMergeBufferEntries && isVectorMemCompletionDelayInst(inst)) {
+        if (!inst->isSquashed() && inst->isExecuted() &&
+            inst->getFault() == NoFault) {
+            panic_if(!vectorMergeBuffer.contains(inst->seqNum),
+                     "Vector memory completion without a merge reservation");
+            if (vectorMergeBuffer.complete(
+                    inst->seqNum, cpu->clockEdge(vectorMergeBufferDelay))) {
+                recordThreadWork(inst->threadNumber);
+                DPRINTF(VectorFixedTiming,
+                        "stage=merge event=data sn=%llu pc=%#lx ready=%llu\n",
+                        inst->seqNum, inst->pcState().instAddr(),
+                        cpu->clockEdge(vectorMergeBufferDelay));
+            }
+            return;
+        }
+        vectorMergeBuffer.removeIf([&](const DynInstPtr &owner) {
+            if (owner->seqNum != inst->seqNum)
+                return false;
+            --vectorMergePending[owner->threadNumber];
+            vectorMergeStartTicks.erase(owner->seqNum);
+            return true;
+        });
+    }
     if (shouldDelayVectorMemCompletion(inst)) {
         enqueueVectorMemCompletionDelay(inst);
         return;
     }
 
-    enqueueWritebackNow(inst);
+    enqueueResultWriteback(inst);
+}
+
+bool
+IEW::admitVectorMerge(const DynInstPtr &inst)
+{
+    if (!vectorMergeBufferEntries ||
+        !isVectorMemCompletionDelayInst(inst) || inst->isSquashed())
+        return true;
+    if (vectorMergeBuffer.contains(inst->seqNum))
+        return true;
+    // The LSQ head lookup asserts nonempty; check the matching per-thread
+    // queue before accessing it. No ROB or LSQ scan is needed for admission.
+    const ThreadID tid = inst->threadNumber;
+    const bool load = inst->isLoad();
+    panic_if(load ? ldstQueue.lqEmpty(tid) : ldstQueue.sqEmpty(tid),
+             "Vector merge issue grant without a matching LSQ entry");
+    const auto &head = ldstQueue.getLSQHeadInst(tid, load);
+    const bool oldest = head && head->seqNum == inst->seqNum;
+    if (!vectorMergeBuffer.admit(inst->seqNum, load, inst, oldest)) {
+        const bool headroom = vectorMergeBuffer.occupancy(load) <
+                              vectorMergeBufferEntries;
+        ++iewStats.vectorMergeBlocked;
+        if (headroom)
+            ++iewStats.vectorMergeHeadroomBlocked;
+        DPRINTF(VectorFixedTiming,
+                "stage=merge event=block sn=%llu pc=%#lx load=%u "
+                "reason=%s oldest=%u lsq_head=%llu used=%u capacity=%u "
+                "reserve=%u\n",
+                inst->seqNum, inst->pcState().instAddr(), load,
+                headroom ? "headroom" : "full", oldest,
+                head ? head->seqNum : 0, vectorMergeBuffer.occupancy(load),
+                vectorMergeBufferEntries, vectorMergeBufferOldestReserve);
+        return false;
+    }
+    if (oldest)
+        ++iewStats.vectorMergeOldestGrants;
+    ++vectorMergePending[inst->threadNumber];
+    vectorMergeStartTicks.emplace(inst->seqNum, curTick());
+    ++iewStats.vectorMergeAdmitted;
+    recordThreadWork(inst->threadNumber);
+    DPRINTF(VectorFixedTiming,
+            "stage=merge event=reserve sn=%llu pc=%#lx load=%u used=%u "
+            "oldest=%u lsq_head=%llu reserve=%u\n",
+            inst->seqNum, inst->pcState().instAddr(), load,
+            vectorMergeBuffer.occupancy(load), oldest,
+            head ? head->seqNum : 0, vectorMergeBufferOldestReserve);
+    return true;
+}
+
+void
+IEW::processVectorMergeCompletions()
+{
+    if (!vectorMergeBufferEntries)
+        return;
+    for (bool load : {true, false}) {
+        for (unsigned released = 0; released < vectorMergeBufferWidth;
+             ++released) {
+            auto ready = vectorMergeBuffer.popReady(load, curTick());
+            if (!ready)
+                break;
+            const auto &inst = *ready;
+            assert(vectorMergePending[inst->threadNumber] != 0);
+            --vectorMergePending[inst->threadNumber];
+            const auto start = vectorMergeStartTicks.find(inst->seqNum);
+            assert(start != vectorMergeStartTicks.end());
+            iewStats.vectorMergeResidenceCycles += static_cast<uint64_t>(
+                cpu->ticksToCycles(curTick() - start->second));
+            vectorMergeStartTicks.erase(start);
+            recordThreadWork(inst->threadNumber);
+            if (inst->isSquashed()) {
+                ++iewStats.vectorMergeSquashed;
+                continue;
+            }
+            ++iewStats.vectorMergeCompleted;
+            DPRINTF(VectorFixedTiming,
+                    "stage=merge event=result sn=%llu pc=%#lx load=%u\n",
+                    inst->seqNum, inst->pcState().instAddr(), load);
+            enqueueResultWriteback(inst);
+        }
+    }
+}
+
+void
+IEW::squashVectorMerge(ThreadID tid, InstSeqNum boundary)
+{
+    const unsigned removed = vectorMergeBuffer.removeIf(
+        [&](const DynInstPtr &inst) {
+            if (inst->threadNumber != tid || inst->seqNum <= boundary)
+                return false;
+            assert(vectorMergePending[tid] != 0);
+            --vectorMergePending[tid];
+            vectorMergeStartTicks.erase(inst->seqNum);
+            return true;
+        });
+    iewStats.vectorMergeSquashed += removed;
+}
+
+Cycles
+IEW::vectorResultWritebackDelayFor(const DynInstPtr& inst) const
+{
+    if (isVectorMemCompletionDelayInst(inst)) {
+        return vectorMemResultToWritebackDelay;
+    }
+    if (inst && inst->isVector() && !inst->isMemRef() &&
+        !inst->staticInst->isVectorConfig()) {
+        return vectorArithResultToWritebackDelay;
+    }
+    return Cycles(0);
+}
+
+void
+IEW::enqueueResultWriteback(const DynInstPtr& inst)
+{
+    const auto delay = vectorResultWritebackDelayFor(inst);
+    if (delay == Cycles(0) || inst->isSquashed() || !inst->isExecuted() ||
+        inst->getFault() != NoFault) {
+        enqueueWritebackNow(inst);
+        return;
+    }
+    if (!delayedVectorCompletionSeqs.insert(inst->seqNum).second) {
+        return;
+    }
+    scheduler->bypassWriteback(inst);
+    inst->completionTick = curTick();
+    const Tick ready = cpu->clockEdge(delay);
+    delayedVectorMemCompletionQ.emplace(
+        ready, DelayedVectorMemCompletion{ready, curTick(), inst, true});
+    ++delayedVectorMemCompletionCount[inst->threadNumber];
+    if (isVectorMemCompletionDelayInst(inst)) {
+        ++iewStats.vectorMemResultWritebackDelayedInsts;
+    } else {
+        ++delayedVectorArithmeticCompletions;
+        ++iewStats.vectorArithResultWritebackDelayedInsts;
+    }
+    recordThreadWork(inst->threadNumber);
+    DPRINTF(VectorFixedTiming,
+            "stage=result_wb event=enqueue sn=%llu pc=%#lx ready=%llu\n",
+            inst->seqNum, inst->pcState().instAddr(), ready);
 }
 
 bool
@@ -1239,28 +1529,66 @@ IEW::isVectorMemCompletionDelayInst(const DynInstPtr& inst) const
 bool
 IEW::shouldDelayVectorMemCompletion(const DynInstPtr& inst) const
 {
-    return vectorMemCompletionDelay > Cycles(0) &&
-           isVectorMemCompletionDelayInst(inst) &&
+    return vectorCompletionDelayFor(inst) > Cycles(0) &&
            !inst->isSquashed() &&
            inst->isExecuted() &&
            inst->getFault() == NoFault;
 }
 
+Cycles
+IEW::vectorCompletionDelayFor(const DynInstPtr& inst) const
+{
+    if (inst && inst->opClass() == enums::VectorUnitStrideLoad &&
+        vectorUnitStrideLoadResponseDelay > Cycles(0)) {
+        panic_if(vectorMemCompletionDelay > Cycles(0),
+                 "Unit-stride response delay and legacy vector memory "
+                 "completion delay cover the same result boundary");
+        return vectorUnitStrideLoadResponseDelay;
+    }
+    if (isVectorMemCompletionDelayInst(inst)) {
+        return vectorMemCompletionDelay;
+    }
+    if (inst && inst->isVector() && !inst->isMemRef() &&
+        !inst->staticInst->isVectorConfig()) {
+        return vectorArithCompletionDelay;
+    }
+    return Cycles(0);
+}
+
 void
 IEW::enqueueVectorMemCompletionDelay(const DynInstPtr& inst)
 {
-    const Tick ready_tick = cpu->clockEdge(vectorMemCompletionDelay);
-    delayedVectorMemCompletionQ.push_back({ready_tick, curTick(), inst});
+    if (!delayedVectorCompletionSeqs.insert(inst->seqNum).second) {
+        return;
+    }
+    const Cycles delay = vectorCompletionDelayFor(inst);
+    const Tick ready_tick = cpu->clockEdge(delay);
+    delayedVectorMemCompletionQ.emplace(
+        ready_tick, DelayedVectorMemCompletion{ready_tick, curTick(), inst});
     ++delayedVectorMemCompletionCount[inst->threadNumber];
 
-    ++iewStats.vectorMemCompletionDelayedInsts;
-    if (inst->isLoad()) {
-        ++iewStats.vectorMemCompletionDelayedLoads;
-    } else if (inst->isStore()) {
-        ++iewStats.vectorMemCompletionDelayedStores;
+    if (isVectorMemCompletionDelayInst(inst)) {
+        ++iewStats.vectorMemCompletionDelayedInsts;
+        if (inst->opClass() == enums::VectorUnitStrideLoad &&
+            vectorUnitStrideLoadResponseDelay > Cycles(0)) {
+            ++iewStats.vectorUnitStrideLoadResponseDelayedInsts;
+        }
+        if (inst->isLoad()) {
+            ++iewStats.vectorMemCompletionDelayedLoads;
+        } else if (inst->isStore()) {
+            ++iewStats.vectorMemCompletionDelayedStores;
+        }
+    } else {
+        ++iewStats.vectorArithCompletionDelayedInsts;
+        ++delayedVectorArithmeticCompletions;
     }
 
     recordThreadWork(inst->threadNumber);
+    DPRINTF(VectorFixedTiming,
+            "stage=completion event=enqueue sn=%llu pc=%#lx cycles=%llu "
+            "ready=%llu memory=%u\n", inst->seqNum,
+            inst->pcState().instAddr(), static_cast<uint64_t>(delay),
+            ready_tick, isVectorMemCompletionDelayInst(inst));
     DPRINTF(IEW,
             "[tid:%i] [sn:%llu] Delay vector memory completion until "
             "tick %llu, opClass=%s\n",
@@ -1273,11 +1601,25 @@ void
 IEW::processDelayedVectorMemCompletions()
 {
     while (!delayedVectorMemCompletionQ.empty() &&
-           delayedVectorMemCompletionQ.front().readyTick <= curTick()) {
-        auto entry = delayedVectorMemCompletionQ.front();
-        delayedVectorMemCompletionQ.pop_front();
+           delayedVectorMemCompletionQ.begin()->first <= curTick()) {
+        auto first = delayedVectorMemCompletionQ.begin();
+        auto entry = first->second;
+        delayedVectorMemCompletionQ.erase(first);
+
+        if (entry.bypassReady && !scheduler->admitVectorWriteback(entry.inst)) {
+            const Tick retry = cpu->clockEdge(Cycles(1));
+            delayedVectorMemCompletionQ.emplace(retry, entry);
+            recordThreadWork(entry.inst->threadNumber);
+            continue;
+        }
 
         auto inst = entry.inst;
+        delayedVectorCompletionSeqs.erase(inst->seqNum);
+        const bool memory = isVectorMemCompletionDelayInst(inst);
+        if (!memory) {
+            assert(delayedVectorArithmeticCompletions > 0);
+            --delayedVectorArithmeticCompletions;
+        }
         ThreadID tid = inst->threadNumber;
         assert(delayedVectorMemCompletionCount[tid] > 0);
         --delayedVectorMemCompletionCount[tid];
@@ -1285,7 +1627,11 @@ IEW::processDelayedVectorMemCompletions()
         recordThreadWork(tid);
 
         if (inst->isSquashed()) {
-            ++iewStats.vectorMemCompletionDelaySquashedInsts;
+            if (memory) {
+                ++iewStats.vectorMemCompletionDelaySquashedInsts;
+            } else {
+                ++iewStats.vectorArithCompletionSquashedInsts;
+            }
             DPRINTF(IEW,
                     "[tid:%i] [sn:%llu] Drop squashed delayed vector "
                     "memory completion\n",
@@ -1295,8 +1641,25 @@ IEW::processDelayedVectorMemCompletions()
 
         const Cycles delay_cycles =
             cpu->ticksToCycles(curTick() - entry.enqueueTick);
-        iewStats.vectorMemCompletionDelayCycles +=
-            static_cast<uint64_t>(delay_cycles);
+        if (entry.bypassReady) {
+            iewStats.vectorResultWritebackDelayCycles +=
+                static_cast<uint64_t>(delay_cycles);
+        } else if (memory) {
+            iewStats.vectorMemCompletionDelayCycles +=
+                static_cast<uint64_t>(delay_cycles);
+            if (inst->opClass() == enums::VectorUnitStrideLoad &&
+                vectorUnitStrideLoadResponseDelay > Cycles(0)) {
+                iewStats.vectorUnitStrideLoadResponseDelayCycles +=
+                    static_cast<uint64_t>(delay_cycles);
+            }
+        } else {
+            iewStats.vectorArithCompletionDelayCycles +=
+                static_cast<uint64_t>(delay_cycles);
+        }
+        DPRINTF(VectorFixedTiming,
+                "stage=completion event=release sn=%llu pc=%#lx "
+                "ready=%llu memory=%u\n", inst->seqNum,
+                inst->pcState().instAddr(), entry.readyTick, memory);
 
         DPRINTF(IEW,
                 "[tid:%i] [sn:%llu] Release delayed vector memory "
@@ -1306,12 +1669,16 @@ IEW::processDelayedVectorMemCompletions()
                     static_cast<uint64_t>(delay_cycles)),
                 enums::OpClassStrings[inst->opClass()]);
 
-        enqueueWritebackNow(inst);
+        if (entry.bypassReady) {
+            enqueueWritebackNow(inst, true);
+        } else {
+            enqueueResultWriteback(inst);
+        }
     }
 }
 
 void
-IEW::enqueueWritebackNow(const DynInstPtr& inst)
+IEW::enqueueWritebackNow(const DynInstPtr& inst, bool bypass_ready)
 {
     // This function should not be called after writebackInsts in a
     // single cycle.  That will cause problems with an instruction
@@ -1323,13 +1690,17 @@ IEW::enqueueWritebackNow(const DynInstPtr& inst)
     // and write the instruction to that time.  If there are not,
     // keep looking back to see where's the first time there's a
     // free slot.
-    while ((*iewQueue)[wbCycle].insts[wbNumInst]) {
-        ++wbNumInst;
-        if (wbNumInst == wbWidth) {
-            ++wbCycle;
-            wbNumInst = 0;
-        }
+    // Asynchronous completions can arrive after the TimeBuffer advances but
+    // before tick() resets the stage cursors. Derive the append position from
+    // the current frame so every producer maintains a dense prefix, including
+    // when delayed vector completions spilled into future frames.
+    wbCycle = 0;
+    while ((*iewQueue)[wbCycle].size == wbWidth) {
+        ++wbCycle;
     }
+    wbNumInst = (*iewQueue)[wbCycle].size;
+    assert(wbNumInst < wbWidth);
+    assert(!(*iewQueue)[wbCycle].insts[wbNumInst]);
 
 #if TRACING_ON
     if (debug::O3PipeView) {
@@ -1337,8 +1708,10 @@ IEW::enqueueWritebackNow(const DynInstPtr& inst)
     }
 #endif
 
-    scheduler->bypassWriteback(inst);
-    inst->completionTick = curTick();
+    if (!bypass_ready) {
+        scheduler->bypassWriteback(inst);
+        inst->completionTick = curTick();
+    }
 
     ThreadID tid = inst->threadNumber;
     if (inst->vpMisprediction) {
@@ -1374,6 +1747,11 @@ IEW::enqueueWritebackNow(const DynInstPtr& inst)
     // Add finished instruction to queue to commit.
     (*iewQueue)[wbCycle].insts[wbNumInst] = inst;
     (*iewQueue)[wbCycle].size++;
+    DPRINTF(VectorFixedTiming,
+            "stage=writeback event=enqueue sn=%llu pc=%#lx frame=%u "
+            "slot=%u size=%u bypass_ready=%u\n", inst->seqNum,
+            inst->pcState().instAddr(), wbCycle, wbNumInst,
+            (*iewQueue)[wbCycle].size, bypass_ready);
 }
 
 void
@@ -1383,12 +1761,22 @@ IEW::squashDelayedVectorMemCompletions(ThreadID tid)
 
     for (auto it = delayedVectorMemCompletionQ.begin();
          it != delayedVectorMemCompletionQ.end();) {
-        auto inst = it->inst;
+        auto inst = it->second.inst;
         if (inst && inst->threadNumber == tid && inst->seqNum > squash_seq) {
             inst->setSquashed();
             assert(delayedVectorMemCompletionCount[tid] > 0);
             --delayedVectorMemCompletionCount[tid];
-            ++iewStats.vectorMemCompletionDelaySquashedInsts;
+            delayedVectorCompletionSeqs.erase(inst->seqNum);
+            if (isVectorMemCompletionDelayInst(inst)) {
+                ++iewStats.vectorMemCompletionDelaySquashedInsts;
+            } else {
+                assert(delayedVectorArithmeticCompletions > 0);
+                --delayedVectorArithmeticCompletions;
+                ++iewStats.vectorArithCompletionSquashedInsts;
+            }
+            DPRINTF(VectorFixedTiming,
+                    "stage=completion event=squash sn=%llu pc=%#lx\n",
+                    inst->seqNum, inst->pcState().instAddr());
             DPRINTF(IEW,
                     "[tid:%i] [sn:%llu] Squash delayed vector memory "
                     "completion, squash_seq=%llu\n",
@@ -1412,6 +1800,7 @@ IEW::updateActivate()
     if (_status == Active && !instQueue.hasReadyInsts() &&
         !ldstQueue.willWB() && delayedVectorMemCompletionQ.empty() &&
         readyLatePredictions.empty() && latePredictionByCycle.empty() &&
+        vectorMergeBuffer.empty() &&
         !any_unblocking) {
         DPRINTF(IEW, "IEW switching to idle\n");
 
@@ -1423,6 +1812,7 @@ IEW::updateActivate()
                                        !delayedVectorMemCompletionQ.empty() ||
                                        !readyLatePredictions.empty() ||
                                        !latePredictionByCycle.empty() ||
+                                       !vectorMergeBuffer.empty() ||
                                        any_unblocking)) {
         // Otherwise there is internal activity.  Set to active.
         DPRINTF(IEW, "IEW switching to active\n");
@@ -1567,6 +1957,30 @@ IEW::canInsertLDSTQue(ThreadID tid)
     return false;
 }
 
+#if GEM5_ENABLE_MATRIX
+bool
+IEW::threadNeedsScalarLsq(ThreadID tid) const
+{
+    auto needs_scalar_lsq = [](const DynInstPtr &inst) {
+        return usesScalarLsqPath(inst) &&
+               (inst->isAtomic() || inst->isLoad() || inst->isStore());
+    };
+
+    if (!fixedbuffer[tid].empty() && needs_scalar_lsq(fixedbuffer[tid].front())) {
+        return true;
+    }
+
+    for (const auto &queue : dispQue) {
+        if (!queue.empty() && queue.front()->threadNumber == tid &&
+            needs_scalar_lsq(queue.front())) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+#endif
 void
 IEW::setDispatchAgeCtr(const DynInstPtr& inst, int dispatch_pos)
 {
@@ -1587,7 +2001,8 @@ IEW::threadHasStageWork(ThreadID tid)
 {
     if (!fixedbuffer[tid].empty() || scheduler->getIQInsts(tid) != 0 ||
         ldstQueue.getCount(tid) != 0 ||
-        delayedVectorMemCompletionCount[tid] != 0) {
+        delayedVectorMemCompletionCount[tid] != 0 ||
+        vectorMergePending[tid] != 0) {
         return true;
     }
 
@@ -1656,10 +2071,17 @@ IEW::dispatchInsts()
         iew_info.robCount = rob->getThreadEntries(i);
         iew_info.iqCount = scheduler->getIQInsts(i);
 
+#if GEM5_ENABLE_MATRIX
+        const bool can_insert_ldst = canInsertLDSTQue(i);
+        const bool needs_scalar_lsq = !cpu->isMatrixBackendEnabled() ||
+            threadNeedsScalarLsq(i);
+        bool ldst_block = needs_scalar_lsq && !can_insert_ldst;
+#else
         bool ldst_block = !canInsertLDSTQue(i);
+#endif
         bool rename_block = stallSig->blockIEW[i] || ldst_block;
-        // LDST queue reservation gates new rename input, but the already
-        // buffered tail must still drain through per-instruction LSQ checks.
+        // Scalar LSQ reservation gates new rename input, but the already
+        // buffered tail must still drain through per-instruction queue checks.
         bool active = !stallSig->blockIEW[i] && !fixedbuffer[i].empty();
         StallReason block_reason = StallReason::NoStall;
         if (stallSig->blockIEW[i]) {
@@ -1802,9 +2224,29 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
             break;
         }
 
+#if GEM5_ENABLE_MATRIX
+        if (isMatrixMemInst(inst) && !ldstQueue.canAllocateMatrixMem(tid)) {
+            DPRINTF(IEW, "[tid:%i] Dispatch: MLSQ has become full.\n", tid);
+
+            iewStats.stallEvents[LSQFull]++;
+            ++iewStats.lsqFullEvents;
+            dispatch_stalls.push(checkDispatchStall(tid, NumDQ, inst, disp_seq));
+            breakDispatch = dispatch_stalls.back();
+            blockReason = breakDispatch;
+            break;
+        }
+
+#endif
         // Check LSQ if inst is LD/ST
+#if GEM5_ENABLE_MATRIX
+        if (usesScalarLsqPath(inst) &&
+            ((inst->isAtomic() && ldstQueue.sqFull(tid)) ||
+             (inst->isLoad() && ldstQueue.lqFull(tid)) ||
+             (inst->isStore() && ldstQueue.sqFull(tid)))) {
+#else
         if ((inst->isAtomic() && ldstQueue.sqFull(tid)) || (inst->isLoad() && ldstQueue.lqFull(tid)) ||
             (inst->isStore() && ldstQueue.sqFull(tid))) {
+#endif
             if (auto *dip = cpu->getDip()) {
                 dip->block(inst, inst->isLoad() ? Dip::LDQ : Dip::STQ);
             }
@@ -1858,7 +2300,20 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
             scheduler->addProducer(inst);
         }
 
+#if GEM5_ENABLE_MATRIX
+        if (isMatrixMemInst(inst)) {
+            DPRINTF(IEW,
+                    "[tid:%i] Dispatch: Matrix memory instruction "
+                    "bypassing scalar LSQ alloc path.\n",
+                    tid);
+            panic_if(!ldstQueue.allocateMatrixMemEntry(inst),
+                     "[tid:%i] MLSQ alloc failed after canAccept [sn:%llu]",
+                     tid, inst->seqNum);
+            add_to_iq = true;
+        } else if (inst->isAtomic()) {
+#else
         if (inst->isAtomic()) {
+#endif
             DPRINTF(IEW,
                     "[tid:%i] Dispatch: Memory instruction "
                     "encountered, adding to LSQ.\n",
@@ -2036,6 +2491,20 @@ IEW::classifyInstToDispQue(ThreadID tid, unsigned max_insts,
                 break;
             }
 
+#if GEM5_ENABLE_MATRIX
+            if (isMatrixMemInst(inst) &&
+                !ldstQueue.hasMatrixMemEntry(inst) &&
+                !ldstQueue.canAllocateMatrixMem(tid)) {
+                DPRINTF(IEW, "[tid:%i] Dispatch: MLSQ has become full.\n", tid);
+                iewStats.stallEvents[LSQFull]++;
+                ++iewStats.lsqFullEvents;
+                dispatch_stalls.push(checkDispatchStall(tid, id, inst, -1));
+                breakDispatch = dispatch_stalls.back();
+                blockReason = breakDispatch;
+                break;
+            }
+
+#endif
             // hardware transactional memory
             // CPU needs to track transactional state in program order.
             const int numHtmStarts = ldstQueue.numHtmStarts(tid);
@@ -2065,6 +2534,13 @@ IEW::classifyInstToDispQue(ThreadID tid, unsigned max_insts,
             if (!inst->isNop() && !inst->isInstPrefetch()) {
                 ++iewStats.dispatchedOps[tid];
             }
+#if GEM5_ENABLE_MATRIX
+            if (isMatrixMemInst(inst) && !ldstQueue.hasMatrixMemEntry(inst)) {
+                panic_if(!ldstQueue.allocateMatrixMemEntry(inst),
+                         "[tid:%i] MLSQ alloc failed after canAccept [sn:%llu]",
+                         tid, inst->seqNum);
+            }
+#endif
             dispQue[id].push_back(inst);
             if (auto *dip = cpu->getDip()) {
                 dip->dispatch(inst);
@@ -2179,10 +2655,29 @@ IEW::dispatchInstFromDispQue()
                 break;
             }
 
+#if GEM5_ENABLE_MATRIX
+            if (isMatrixMemInst(inst) &&
+                !ldstQueue.canAllocateMatrixMem(tid) &&
+                !ldstQueue.hasMatrixMemEntry(inst)) {
+                DPRINTF(IEW, "[tid:%i] Dispatch: MLSQ has become full.\n", tid);
+
+                iewStats.stallEvents[LSQFull]++;
+                ++iewStats.lsqFullEvents;
+                break;
+            }
+
+#endif
             // Check LSQ if inst is LD/ST
+#if GEM5_ENABLE_MATRIX
+            if (usesScalarLsqPath(inst) &&
+                ((inst->isAtomic() && ldstQueue.sqFull(tid)) ||
+                 (inst->isLoad() && ldstQueue.lqFull(tid)) ||
+                 (inst->isStore() && ldstQueue.sqFull(tid)))) {
+#else
             if ((inst->isAtomic() && ldstQueue.sqFull(tid)) ||
                 (inst->isLoad() && ldstQueue.lqFull(tid)) ||
                 (inst->isStore() && ldstQueue.sqFull(tid))) {
+#endif
                 if (cpu->getTea() && (inst->isStore() || inst->isAtomic()) &&
                     (rob->isEmpty(tid) || rob->readHeadInst(tid) == inst)) {
                     inst->teaSetEvent(TeaEvent::DR_SQ);
@@ -2198,7 +2693,20 @@ IEW::dispatchInstFromDispQue()
 
             bool add_to_iq = false;
             // Otherwise issue the instruction just fine.
+#if GEM5_ENABLE_MATRIX
+            if (isMatrixMemInst(inst)) {
+                DPRINTF(IEW,
+                        "[tid:%i] Dispatch: Matrix memory instruction "
+                        "bypassing scalar LSQ alloc path.\n",
+                        tid);
+                panic_if(!ldstQueue.hasMatrixMemEntry(inst),
+                         "[tid:%i] MLSQ entry missing at IQ dispatch [sn:%llu]",
+                         tid, inst->seqNum);
+                add_to_iq = true;
+            } else if (inst->isAtomic()) {
+#else
             if (inst->isAtomic()) {
+#endif
                 DPRINTF(IEW, "[tid:%i] Dispatch: Memory instruction "
                         "encountered, adding to LSQ.\n", tid);
 
@@ -2517,7 +3025,30 @@ IEW::executeInsts()
         // Execute instruction.
         // Note that if the instruction faults, it will be handled
         // at the commit stage.
+#if GEM5_ENABLE_MATRIX
+        if (isMatrixMemInst(inst)) {
+            DPRINTF(IEW,
+                    "Execute: Routing matrix memory reference to "
+                    "MlsUnit stage-D pipeline.\n");
+            if (inst->isMatrixInst() && inst->matrixNeedAmuCtrl()) {
+                inst->clearMatrixPayload();
+            }
+            auto matrix_result = ldstQueue.issueMatrixMem(inst);
+            if (!matrix_result.needReplay && inst->getFault() == NoFault) {
+                notifyExecuted(inst);
+            }
+            if (!matrix_result.needReplay) {
+                inst->setExecuted();
+                readyToFinish(inst);
+            } else {
+                DPRINTF(IEW,
+                        "Matrix replay armed [tid:%i] [sn:%llu].\n",
+                        inst->threadNumber, inst->seqNum);
+            }
+        } else if (inst->isMemRef()) {
+#else
         if (inst->isMemRef()) {
+#endif
             DPRINTF(IEW, "Execute: Calculating address for memory "
                     "reference.\n");
 
@@ -2559,6 +3090,11 @@ IEW::executeInsts()
                     !scheduler->fpExecutionReady(inst)) {
                     continue;
                 }
+#if GEM5_ENABLE_MATRIX
+                if (inst->isMatrixInst() && inst->matrixNeedAmuCtrl()) {
+                    inst->clearMatrixPayload();
+                }
+#endif
                 inst->execute();
                 if (!inst->readPredicate())
                     inst->forwardOldRegs();
@@ -2630,6 +3166,11 @@ IEW::writebackInsts()
              toCommit->insts[inst_num]; inst_num++) {
         DynInstPtr inst = toCommit->insts[inst_num];
         ThreadID tid = inst->threadNumber;
+        DPRINTF(VectorFixedTiming,
+                "stage=writeback event=consume sn=%llu pc=%#lx slot=%u "
+                "executed=%u squashed=%u\n", inst->seqNum,
+                inst->pcState().instAddr(), inst_num, inst->isExecuted(),
+                inst->isSquashed());
 
         if (inst->isLoad()) {
             inst->pf_source = ldstQueue.getLoadPFSource(inst);
@@ -2732,7 +3273,11 @@ IEW::tick()
     cycleThreadWork.fill(false);
     cycleThreadSquash.fill(false);
     iewStats.vectorMemCompletionDelayQueueOccupancy +=
-        delayedVectorMemCompletionQ.size();
+        delayedVectorMemCompletionQ.size() - delayedVectorArithmeticCompletions;
+    iewStats.vectorArithCompletionQueueOccupancy +=
+        delayedVectorArithmeticCompletions;
+    iewStats.vectorMergeOccupancy += vectorMergeBuffer.occupancy(true) +
+                                       vectorMergeBuffer.occupancy(false);
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         toFetch->iewInfo[tid].redirectPending = false;
         toFetch->iewInfo[tid].redirectLastValidSeqNum = 0;
@@ -2814,10 +3359,14 @@ IEW::tick()
             instQueue.finishFpDeferredReads();
         }
 
+        processVectorMergeCompletions();
         processDelayedVectorMemCompletions();
 
         writebackInsts();
     }
+#if GEM5_ENABLE_MATRIX
+    ldstQueue.scheduleMatrixMemReplay();
+#endif
     scheduler->issueAndSelect();
 
     bool broadcast_free_entries = false;
@@ -2864,6 +3413,10 @@ IEW::tick()
             updateLSQNextCycle = true;
 
             instQueue.commit(fromCommit->commitInfo[tid].doneSeqNum,tid);
+#if GEM5_ENABLE_MATRIX
+            ldstQueue.retireCommittedMatrixMem(
+                tid, fromCommit->commitInfo[tid].doneSeqNum);
+#endif
         }
 
         if (fromCommit->commitInfo[tid].nonSpecSeqNum != 0) {
@@ -3102,7 +3655,19 @@ IEW::dqTypeToReason(DQType dq_type)
 IEW::DQType
 IEW::getInstDQType(const DynInstPtr &inst)
 {
-    if (inst->isMemRef() || inst->isReadBarrier() || inst->isWriteBarrier() || inst->isNonSpeculative()) {
+#if GEM5_ENABLE_MATRIX
+    if (isMatrixMemOpClass(inst->opClass())) {
+        return MemDQ;
+    }
+    if (isMatrixIntOpClass(inst->opClass())) {
+        return IntDQ;
+    }
+    if (isMatrixFvOpClass(inst->opClass())) {
+        return FVDQ;
+    }
+#endif
+    if (inst->isMemRef() || inst->isReadBarrier() || inst->isWriteBarrier() ||
+        inst->isNonSpeculative()) {
         return MemDQ;
     }
     // FIX: fcvt_s_w (Int2Fp) reads INT register, needs INT read port -> should go to IntDQ

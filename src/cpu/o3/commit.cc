@@ -56,6 +56,7 @@
 #include "base/loader/symtab.hh"
 #include "base/logging.hh"
 #include "base/output.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "config/the_isa.hh"
 #include "cpu/base.hh"
 #include "cpu/checker/cpu.hh"
@@ -105,7 +106,8 @@ Commit::processTrapEvent(ThreadID tid)
 }
 
 Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUParams &params)
-    : commitPolicy(params.smtCommitPolicy),
+    : dataFenceSquashAfter(params.dataFenceSquashAfter),
+      commitPolicy(params.smtCommitPolicy),
       stuckCheckEvent([this]() {
         static std::vector<DynInstPtr> debug_insts;
 
@@ -267,6 +269,8 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
       ADD_STAT(commitNonSpecStalls, statistics::units::Count::get(),
                "The number of times commit has been forced to stall to "
                "communicate backwards"),
+      ADD_STAT(dataFenceSquashes, statistics::units::Count::get(),
+               "Architectural data-fence retirement redirects"),
       ADD_STAT(recovery_bubble, "Unutilized issue-pipeline slots due to recovery from earlier miss-speculation"),
       ADD_STAT(branchMispredicts, statistics::units::Count::get(),
                "The number of times a branch was mispredicted"),
@@ -1886,7 +1890,8 @@ Commit::commitInsts()
                                     RiscvISA::MISCREG_VTYPE);
                             tc->getDecoderPtr()->as<RiscvISA::Decoder>().setVtype(new_vtype);
                         }
-                        if (hasExecutedYoungerInst(tid, head_inst->seqNum)) {
+                        if (!head_inst->vectorConfigOverlaps() &&
+                            hasExecutedYoungerInst(tid, head_inst->seqNum)) {
                             DPRINTF(Commit,
                                     "[tid:%i] [sn:%llu] Vector config "
                                     "committed with executed younger "
@@ -1994,7 +1999,20 @@ Commit::commitInsts()
 
                     // If this is an instruction that doesn't play nicely with
                     // others squash everything and restart fetch
-                    if (head_inst->isSquashAfter())
+                    const bool data_fence_squash =
+                        dataFenceSquashAfter && !head_inst->isMicroop() &&
+                        head_inst->isReadBarrier() &&
+                        head_inst->isWriteBarrier() &&
+                        (static_cast<RiscvISA::RiscvStaticInst *>(
+                            head_inst->staticInst.get())->machInst &
+                            0x707f) == 0x000f;
+                    if (data_fence_squash) {
+                        ++stats.dataFenceSquashes;
+                        DPRINTF(Commit,
+                                "Data fence retirement redirect [sn:%llu]\n",
+                                head_inst->seqNum);
+                    }
+                    if (head_inst->isSquashAfter() || data_fence_squash)
                         squashAfter(tid, head_inst);
 
                     if (drainPending) {
@@ -2079,6 +2097,16 @@ Commit::commitInsts()
         toIEW->commitInfo[tid].robheadSeqNum = robheadSeqNum;
     }
 
+#if GEM5_ENABLE_MATRIX
+    if (cpu->isMatrixBackendEnabled()) {
+        for (ThreadID tid : *activeThreads) {
+            if (rob->tryIssueMatrixAmuEntry(tid)) {
+                break;
+            }
+        }
+    }
+
+#endif
     DPRINTF(CommitRate, "%i\n", num_committed);
     stats.numCommittedDist.sample(num_committed);
 
@@ -2115,6 +2143,9 @@ Commit::diffInst(ThreadID tid, const DynInstPtr &inst) {
     std::memcpy(cpu->diffInfo.amoOldGoldenValue, inst->getAmoOldGoldenValuePtr(), std::min((uint32_t)inst->effSize, (uint32_t)sizeof(cpu->diffInfo.amoOldGoldenValue)));
     cpu->recordCommittedStore(tid, inst);
     cpu->difftestStep(tid, inst->seqNum);
+#if GEM5_ENABLE_MATRIX
+    cpu->checkMatrixCommit(tid, inst);
+#endif
 }
 
 
@@ -2414,6 +2445,14 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
     if (head_inst->isHtmStart())
         iewStage->setLastRetiredHtmUid(tid, head_inst->getHtmTransactionUid());
 
+#if GEM5_ENABLE_MATRIX
+    if (head_inst->hasStagedMatrixTokenReset()) {
+        cpu->commitMatrixResetToken(
+            tid, head_inst->stagedMatrixTokenResetIndex(),
+            head_inst->seqNum);
+    }
+
+#endif
     if (valuePred && head_inst->canLVP() && (inst_fault == NoFault)) {
         // essential trainning info for all value predictors
         valuepred::VPUpdateInfo updateInfo;
@@ -2534,6 +2573,9 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
         }
     }
 
+#if GEM5_ENABLE_MATRIX
+    rob->noteMatrixAmuCommit(head_inst);
+#endif
     // Finally clear the head ROB entry.
     if (auto *tea = cpu->getTea()) {
         tea->commit(head_inst);
@@ -2635,7 +2677,28 @@ Commit::moveInstsToBuffer()
                         commitStatus[i] == TrapPending;
         const unsigned allocation = rob->isHybrid() ? hybrid_plan.size() :
             std::min<unsigned>(fixedbuffer[i].size(), renameWidth);
+#if GEM5_ENABLE_MATRIX
+        const bool robEntryBlock =
+            !rob->canAllocate(i, allocation);
+        unsigned amuEntryDemand = 0;
+        if (cpu->isMatrixBackendEnabled()) {
+            auto inst_it = fixedbuffer[i].begin();
+            const auto window = std::min<unsigned>(fixedbuffer[i].size(), renameWidth);
+            for (unsigned inst_num = 0; inst_num < window;
+                 ++inst_num, ++inst_it) {
+                const auto &inst = *inst_it;
+                if (inst && !inst->isSquashed() &&
+                    inst->isMatrixInst() && inst->matrixNeedAmuCtrl()) {
+                    ++amuEntryDemand;
+                }
+            }
+        }
+        const bool matrixAmuEntryBlock =
+            rob->numFreeMatrixAmuEntries(i) < amuEntryDemand;
+        bool block = robEntryBlock || matrixAmuEntryBlock || robblock;
+#else
         bool block = !rob->canAllocate(i, allocation) || robblock;
+#endif
         bool active = !block && !fixedbuffer[i].empty();
         StallReason block_reason = StallReason::NoStall;
         if (robblock) {
@@ -2658,7 +2721,18 @@ Commit::moveInstsToBuffer()
                 block_reason = StallReason::ROBFull;
             }
         }
+#if GEM5_ENABLE_MATRIX
+        DPRINTF(Commit,
+                "Thread %i: block %i robblock %i robEntryBlock %i "
+                "matrixAmuEntryBlock %i active %i shadowFree %u shadowDemand %u "
+                "renameBuffered %llu\n",
+                i, block, robblock, robEntryBlock, matrixAmuEntryBlock, active,
+                rob->numFreeMatrixAmuEntries(i),
+                amuEntryDemand,
+                static_cast<unsigned long long>(fixedbuffer[i].size()));
+#else
         DPRINTF(Commit, "Thread %i: block %i robblock %i active %i\n", i, block, robblock, active);
+#endif
 
         stallSig->blockIEW[i] = block;
         stallSig->iewBlockReason[i] = block ? block_reason : StallReason::NoStall;
@@ -2813,6 +2887,9 @@ Commit::markCompletedInsts()
             // Mark the instruction as ready to commit.
             fromIEW->insts[inst_num]->setCanCommit();
             auto &inst = fromIEW->insts[inst_num];
+#if GEM5_ENABLE_MATRIX
+            rob->noteMatrixAmuWriteback(inst);
+#endif
 
             panic_if(!inst->isInROB(),
                      "[tid:%i] [sn:%llu] Committed instruction not found in ROB",

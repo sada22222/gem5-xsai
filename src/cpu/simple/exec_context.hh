@@ -52,6 +52,11 @@
 #include "cpu/translation.hh"
 #include "mem/request.hh"
 
+#if GEM5_ENABLE_MATRIX
+#include "arch/riscv/regs/misc.hh"
+
+#endif
+
 namespace gem5
 {
 
@@ -314,6 +319,11 @@ class SimpleExecContext : public ExecContext
         if (reg.is(InvalidRegClass))
             return 0;
         (*execContextStats.numRegReads[reg.classValue()])++;
+        if (si->isPreparedScalarSource(idx)) {
+            TheISA::VecRegContainer value;
+            thread->getReg(reg, &value);
+            return value.as<RegVal>()[0];
+        }
         return thread->getReg(reg);
     }
 
@@ -373,6 +383,13 @@ class SimpleExecContext : public ExecContext
      * Reads a miscellaneous register, handling any architectural
      * side effects due to reading that register.
      */
+#if GEM5_ENABLE_MATRIX
+    RegVal readMatrixConfig(unsigned index) override
+    {
+        return readMiscReg(RiscvISA::MISCREG_MCFG0 + index);
+    }
+#endif
+
     RegVal
     readMiscReg(int misc_reg) override
     {

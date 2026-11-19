@@ -283,6 +283,17 @@ This script will now install the hook in your .git/hooks/ directory.
 Press enter to continue, or ctrl-c to abort:
 ```
 
+### Matrix support
+
+Matrix support is compiled into RISC-V builds. Runtime configuration controls
+whether a CPU uses the Matrix backend, memory path, response lane, and
+scheduler resources, so ordinary scalar/vector runs can use the same binary
+with Matrix disabled.
+
+For Matrix workloads, pass `--matrix` to `configs/example/kmhv2.py`,
+`kmhv3.py`, or `idealkmhv3.py`. Omitting `--matrix` keeps the Matrix runtime
+path disabled while preserving the ordinary scalar/vector resources.
+
 ## Run Gem5
 
 Users must properly prepare workloads before running GEM5, plz read [Workflows](#workflows-how-to-run-workloads) first.
@@ -436,6 +447,10 @@ export GCBV_RESTORER=`realpath build/gcpt.bin`
 ```
 
 ## Difftest with NEMU
+
+For the Matrix extension, see the [Matrix build and run guide](src/matrix/README.md).
+It covers standalone NEMU, supplying an external Matrix reference `.so`, the
+KMHV2 GEM5 preset, supported workloads, result checks, and the eight-commit series.
 
 NEMU is used as a reference design for XS-GEM5.
 Typical workflow is as follows.

@@ -48,13 +48,18 @@
 #ifndef __CPU_MINOR_EXEC_CONTEXT_HH__
 #define __CPU_MINOR_EXEC_CONTEXT_HH__
 
+#include "cpu/base.hh"
 #include "cpu/exec_context.hh"
 #include "cpu/minor/execute.hh"
 #include "cpu/minor/pipeline.hh"
-#include "cpu/base.hh"
 #include "cpu/simple_thread.hh"
-#include "mem/request.hh"
 #include "debug/MinorExecute.hh"
+#include "mem/request.hh"
+
+#if GEM5_ENABLE_MATRIX
+#include "arch/riscv/regs/misc.hh"
+
+#endif
 
 namespace gem5
 {
@@ -254,6 +259,13 @@ class ExecContext : public gem5::ExecContext
     {
         return thread.readMiscRegNoEffect(misc_reg);
     }
+
+#if GEM5_ENABLE_MATRIX
+    RegVal readMatrixConfig(unsigned index) override
+    {
+        return readMiscReg(RiscvISA::MISCREG_MCFG0 + index);
+    }
+#endif
 
     RegVal
     readMiscReg(int misc_reg) override

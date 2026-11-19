@@ -780,6 +780,13 @@ Build variables for {dir}:
     # Pull all the sticky variables into the CONF dict.
     env['CONF'].update({key: env[key] for key in sticky_vars.keys()})
 
+    # Matrix support is part of every RISC-V build.  Runtime configuration
+    # still controls whether a CPU exposes the Matrix backend, memory port,
+    # and coherent Matrix resources.
+    env['CONF']['GEM5_ENABLE_MATRIX'] = (
+        env['CONF']['TARGET_ISA'] == 'riscv'
+    )
+
     # Do this after we save setting back, or else we'll tack on an
     # extra 'qdo' every time we run scons.
     if env['CONF']['BATCH']:

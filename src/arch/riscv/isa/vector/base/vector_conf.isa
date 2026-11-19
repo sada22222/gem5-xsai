@@ -84,7 +84,7 @@ def template VConfConstructor {{
         vtypesrcIdx = _numSrcRegs;
         setSrcRegIdx(_numSrcRegs++, VecRenamedVTYPEReg);
         vtypeIsImm = %(vtypeIsImm)s;
-        earlyVtype = %(earlyVtype)s;
+        earlyVtype = canonicalVtype(%(earlyVtype)s);
     }
 }};
 
@@ -93,8 +93,6 @@ def template VConfExecute {{
     %(class_name)s::execute(ExecContext *xc,
         Trace::InstRecord *traceData) const
     {
-        auto tc = xc->tcBase();
-
         // All vector configuration instructions are illegal when the
         // vector context is disabled. This check must happen before
         // writing vstart, vtype or vl, because those writes may mark
@@ -120,27 +118,13 @@ def template VConfExecute {{
         assert(vtypesrcIdx > 0);
         VTYPE current_vtype = xc->getRegOperand(this, vtypesrcIdx);
 
-        tc->setMiscReg(MISCREG_VSTART, 0);
+        // Publish only at retirement. O3 forwards the logical reset to
+        // consumers dominated by a speculative overlapping configuration.
+        xc->setMiscReg(MISCREG_VSTART, 0);
 
         uint32_t vlen = xc->readMiscReg(MISCREG_VLENB) * 8;
-        uint32_t vlmax = getVlmax(requested_vtype, vlen);
-
-        VTYPE new_vtype = requested_vtype;
-        {
-            vlmax = getVlmax(new_vtype, vlen);
-            float vflmul = getVflmul(new_vtype.vlmul);
-            uint32_t sew = getSew(new_vtype.vsew);
-            uint32_t new_vill =
-                !(vflmul >= 0.125 && vflmul <= 8) ||
-                sew > std::min(vflmul, 1.0f) * ELEN ||
-                (requested_vtype >> 8) != 0;
-
-            if (new_vill) {
-                vlmax = 0;
-                new_vtype = 0;
-                new_vtype.vill = 1;
-            }
-        }
+        VTYPE new_vtype = canonicalVtype(requested_vtype);
+        uint32_t vlmax = new_vtype.vill ? 0 : getVlmax(new_vtype, vlen);
 
         xc->setMiscReg(MISCREG_VTYPE, new_vtype);
 
@@ -161,6 +145,7 @@ def template VConfExecute {{
         Rd = new_vl;
         // renamed vl
         xc->setRegOperand(this, 1, new_vl);
+        xc->setVlSummaryResult(1, new_vl != 0, new_vl == vlmax);
         // renamed vtype
         xc->setRegOperand(this, 2, (uint32_t)new_vtype);
 

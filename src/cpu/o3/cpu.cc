@@ -47,6 +47,8 @@
 #include <limits>
 
 #include "arch/riscv/regs/misc.hh"
+#include "arch/riscv/regs/vector.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "config/the_isa.hh"
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
@@ -66,6 +68,7 @@
 #include "debug/Quiesce.hh"
 #include "debug/ValueCommit.hh"
 #include "enums/MemoryMode.hh"
+#include "params/RiscvDecoder.hh"
 #include "sim/async.hh"
 #include "sim/cur_tick.hh"
 #include "sim/full_system.hh"
@@ -73,6 +76,11 @@
 #include "sim/stat_control.hh"
 #include "sim/system.hh"
 
+#if GEM5_ENABLE_MATRIX
+#include "cpu/o3/matrix_cpu_state.hh"
+#include "matrix/CUTETOP.hh"
+
+#endif
 namespace gem5
 {
 
@@ -104,7 +112,11 @@ CPU::CPU(const BaseO3CPUParams &params)
               params.numPhysVecPredRegs,
               params.numPhysCCRegs,
               params.numPhysRMiscRegs,
+#if GEM5_ENABLE_MATRIX
+              matrixRegClasses(params)),
+#else
               params.isa[0]->regClasses()),
+#endif
 
       freeList(name() + ".freelist", &regFile, params),
 
@@ -141,9 +153,19 @@ CPU::CPU(const BaseO3CPUParams &params)
       enableMoveElimination(params.enableMoveElimination),
       enableConstantFolding(params.enableConstantFolding),
       enableMovImmElimination(params.enableMovImmElimination),
+      enableVectorOldVdElim(params.enableVectorOldVdElim),
+      vectorOldVdElimMode(params.vectorOldVdElimMode),
+      enableVectorConfigOverlap(params.enableVectorConfigOverlap),
       cpuStats(this),
       valuePred(params.valuePred)
 {
+    fatal_if(vectorOldVdElimMode != "all" &&
+                 vectorOldVdElimMode != "load-dispatch-only" &&
+                 vectorOldVdElimMode != "rename-only" &&
+                 vectorOldVdElimMode != "iq-late-only" &&
+                 vectorOldVdElimMode != "arithmetic-only" &&
+                 vectorOldVdElimMode != "unit-stride-load-only",
+             "Unsupported vectorOldVdElimMode: %s", vectorOldVdElimMode);
     if (!params.switched_out) {
         _status = Running;
     } else {
@@ -164,6 +186,10 @@ CPU::CPU(const BaseO3CPUParams &params)
         tids.resize(numThreads);
     }
 
+#if GEM5_ENABLE_MATRIX
+    initMatrix(params);
+
+#endif
     // The stages also need their CPU pointer setup.  However this
     // must be done at the upper level CPU because they have pointers
     // to the upper level CPU, and not this CPU.
@@ -654,6 +680,9 @@ CPU::tick()
     rename.tick();
     decode.tick();
     fetch.tick();
+#if GEM5_ENABLE_MATRIX
+    serviceMatrixBackend();
+#endif
 
     fetchTimebuffer.advance();
     decodeTimebuffer.advance();
@@ -700,6 +729,14 @@ void
 CPU::init()
 {
     BaseCPU::init();
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        const auto &decoder = dynamic_cast<const RiscvDecoderParams &>(
+            threadContexts[tid]->getDecoderPtr()->params());
+        const auto vec_regs = isa[tid]->regClasses().at(VecRegClass).numRegs();
+        panic_if(decoder.vectorScalarHelpers !=
+                     (vec_regs > RiscvISA::VecScalarReg0),
+                 "Vector scalar helpers require matching decoder and ISA flags");
+    }
 
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         // Set noSquashFromTC so that the CPU doesn't squash when initially
@@ -714,10 +751,27 @@ CPU::init()
     commit.setThreads(thread);
 }
 
+#if GEM5_ENABLE_MATRIX
+Port &
+CPU::getPort(const std::string &if_name, PortID idx)
+{
+    if (if_name == "matrix_mem_port") {
+        panic_if(!enableMatrixMemPort,
+                 "matrix_mem_port requested while enableMatrixMemPort=false");
+        return *matrixState->memoryPort;
+    }
+
+    return BaseCPU::getPort(if_name, idx);
+}
+
+#endif
 void
 CPU::startup()
 {
     BaseCPU::startup();
+#if GEM5_ENABLE_MATRIX
+    syncMatrixTokens();
+#endif
 
     fetch.startupStage();
     decode.startupStage();
@@ -1002,6 +1056,18 @@ CPU::trap(const Fault &fault, ThreadID tid, const StaticInstPtr &inst)
 void
 CPU::serializeThread(CheckpointOut &cp, ThreadID tid) const
 {
+#if GEM5_ENABLE_MATRIX
+    if (tid == 0 && matrixHasLiveState()) {
+        panic("Serializing O3 CPU with live matrix register state is "
+              "unsupported; checkpoint would lose backend register contents.");
+    }
+
+    if (tid == 0 && matrixHasPendingWork()) {
+        panic("Serializing O3 CPU with pending or live matrix backend state "
+              "is unsupported; drain/checkpoint must not lose matrix "
+              "register contents.");
+    }
+#endif
     thread[tid]->serialize(cp);
 }
 
@@ -1017,6 +1083,13 @@ CPU::drain()
     // Deschedule any power gating event (if any)
     deschedulePowerGatingEvent();
 
+#if GEM5_ENABLE_MATRIX
+    if (matrixHasLiveState()) {
+        panic("Draining O3 CPU with live matrix register state is unsupported; "
+              "checkpoint would lose backend register contents.");
+    }
+
+#endif
     // If the CPU isn't doing anything, then return immediately.
     if (switchedOut())
         return DrainState::Drained;
@@ -1134,6 +1207,13 @@ CPU::isCpuDrained() const
         drained = false;
     }
 
+#if GEM5_ENABLE_MATRIX
+    if (matrixHasPendingWork()) {
+        DPRINTF(Drain, "Matrix backend not drained.\n");
+        drained = false;
+    }
+
+#endif
     return drained;
 }
 
@@ -1171,6 +1251,11 @@ CPU::drainResume()
 void
 CPU::switchOut()
 {
+#if GEM5_ENABLE_MATRIX
+    panic_if(matrixHasLiveState() || matrixHasPendingWork(),
+             "Switching O3 CPU with pending or live Matrix state is "
+             "unsupported; CPU switch would lose backend state.");
+#endif
     DPRINTF(O3CPU, "Switching out\n");
     BaseCPU::switchOut();
 
@@ -1394,6 +1479,36 @@ CPU::setReg(PhysRegIdPtr phys_reg, const void *val)
         break;
     }
     regFile.setReg(phys_reg, val);
+}
+
+void
+CPU::setVlSummary(PhysRegIdPtr phys_reg, bool is_nonzero, bool is_vlmax)
+{
+    scoreboard.setVlSummary(phys_reg, is_nonzero, is_vlmax);
+}
+
+void
+CPU::clearVlSummary(PhysRegIdPtr phys_reg)
+{
+    scoreboard.clearVlSummary(phys_reg);
+}
+
+bool
+CPU::hasVlSummary(PhysRegIdPtr phys_reg) const
+{
+    return scoreboard.hasVlSummary(phys_reg);
+}
+
+bool
+CPU::vlIsNonZero(PhysRegIdPtr phys_reg) const
+{
+    return scoreboard.vlIsNonZero(phys_reg);
+}
+
+bool
+CPU::vlIsVlmax(PhysRegIdPtr phys_reg) const
+{
+    return scoreboard.vlIsVlmax(phys_reg);
 }
 
 RegVal
@@ -1841,6 +1956,38 @@ CPU::readGem5Regs(ThreadID tid)
     diffAllStates->gem5RegFile.fcsr =
         (readMiscRegNoEffect(RiscvISA::MISCREG_FRM, tid) & 0x7) << 5 |
         (readMiscRegNoEffect(RiscvISA::MISCREG_FFLAGS, tid) & 0x1f);
+#if GEM5_ENABLE_MATRIX
+    diffAllStates->gem5RegFile.mcsr =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMCSR, tid);
+    diffAllStates->gem5RegFile.mxrm =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMXRM, tid);
+    diffAllStates->gem5RegFile.msat =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMSAT, tid);
+    diffAllStates->gem5RegFile.mfflags =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMFFLAGS, tid);
+    diffAllStates->gem5RegFile.mfrm =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMFRM, tid);
+    diffAllStates->gem5RegFile.msaten =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XMSATEN, tid);
+    diffAllStates->gem5RegFile.tlenb =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XTLENB, tid);
+    diffAllStates->gem5RegFile.trlenb =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XTRLENB, tid);
+    diffAllStates->gem5RegFile.alenb =
+        readMiscRegNoEffect(RiscvISA::MISCREG_XALENB, tid);
+    diffAllStates->gem5RegFile.mtilem =
+        readMiscRegNoEffect(RiscvISA::MISCREG_MTILEM, tid);
+    diffAllStates->gem5RegFile.mtilen =
+        readMiscRegNoEffect(RiscvISA::MISCREG_MTILEN, tid);
+    diffAllStates->gem5RegFile.mtilek =
+        readMiscRegNoEffect(RiscvISA::MISCREG_MTILEK, tid);
+    // msync is the number of synchronization registers, not a token value.
+    diffAllStates->gem5RegFile.msync = RiscvISA::ISA::MatrixTokenCount;
+    for (unsigned i = 0; i < 8; ++i) {
+        diffAllStates->gem5RegFile.mcfg[i] =
+            readMiscRegNoEffect(RiscvISA::MISCREG_MCFG0 + i, tid);
+    }
+#endif // GEM5_ENABLE_MATRIX
     for (int i = 0; i < 32; i++) {
         diffAllStates->gem5RegFile[i] = readArchIntReg(i, tid);
         diffAllStates->gem5RegFile[i + 32] = readArchFloatReg(i, tid);

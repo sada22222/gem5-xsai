@@ -49,6 +49,7 @@
 #include "arch/riscv/insts/mem.hh"
 #include "arch/riscv/pcstate.hh"
 #include "base/intmath.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "cpu/o3/trace/TraceInstruction.hh"
 #include "debug/DynInst.hh"
 #include "debug/IQ.hh"
@@ -145,6 +146,11 @@ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
     instFlags[Predicate] = true;
     instFlags[MemAccPredicate] = true;
 
+#if GEM5_ENABLE_MATRIX
+    initMatrixInstInfo();
+    clearMatrixPayload();
+
+#endif
 #ifndef NDEBUG
     ++cpu->instcount;
 
@@ -695,7 +701,8 @@ DynInst::printDisassemblyAndResult(const std::string &site) const
             staticInst->disassemble(pcState().instAddr()));
     if (instResult.size() > 0) {
         DPRINTFR(CommitTrace, ", res: %#lx", instResult.front().as<uint64_t>());
-    } else if (numDestRegs() > 0 && isVector()) {
+    } else if (numDestRegs() > 0 && isVector() &&
+               destRegIdx(0).is(VecRegClass)) {
         uint64_t val[RiscvISA::NumVecElemPerVecReg];
         cpu->getArchReg(destRegIdx(0), val, threadNumber);
         std::string s_val;

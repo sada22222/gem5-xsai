@@ -171,6 +171,7 @@ class Commit
   private:
     /** Overall commit status. */
     CommitStatus _status;
+    const bool dataFenceSquashAfter;
     /** Next commit status, to be set at the end of the cycle. */
     CommitStatus _nextStatus;
     std::set<uint64_t> faultNum;
@@ -633,6 +634,7 @@ class Commit
          * to a non-speculative instruction reaching the head of the ROB.
          */
         statistics::Scalar commitNonSpecStalls;
+        statistics::Scalar dataFenceSquashes;
 
         statistics::Vector recovery_bubble;
         /** Stat for the total number of branch mispredicts that caused a

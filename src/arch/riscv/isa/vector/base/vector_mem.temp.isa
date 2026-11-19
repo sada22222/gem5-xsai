@@ -114,6 +114,16 @@ public:
     %(class_name)s(ExtMachInst _machInst, uint8_t _microIdx, VectorMicroInfo& _vmi)
     : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s, _microIdx)
     {
+        // Only a non-segment unit-stride micro-op that owns a complete
+        // physical destination slice can eliminate old_vd in this model.
+        // vstart is not modeled on this path, so this contract assumes the
+        // existing vstart==0 execution model.
+        const bool full_dest_slice =
+            _machInst.nf == 0 &&
+            (static_cast<float>(eew) / sew * vflmul) >= 1.0f;
+        allowOldVdElim = full_dest_slice;
+        dependOldVd = !full_dest_slice;
+        writePartVd = !full_dest_slice;
         %(set_reg_idx_arr)s;
         vmi = _vmi;
         assert(~vmi.microVd);
@@ -163,7 +173,7 @@ Fault
     if (fault != NoFault)
         return fault;
 
-    COPY_OLD_VD();
+    COPY_OLD_VD_OR_AGNOSTIC();
 
     size_t ei;
     for (size_t i = 0; i < vmi.re - vmi.rs; i++) {
@@ -270,7 +280,7 @@ Fault
     bool vm_zero = false;
 #else
     VM_REQUIRED();
-    COPY_OLD_VD();
+    COPY_OLD_VD_OR_AGNOSTIC();
     bool vm_zero = !this->vm && popcount_in_byte(tmp_v0.as<uint64_t>(), vmi.rs, vmi.re) == 0;
 #endif
 
@@ -366,6 +376,8 @@ public:
     %(class_name)s(ExtMachInst _machInst, uint8_t _microIdx, VectorMicroInfo& _vmi)
     : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s, _microIdx)
     {
+        dependOldVd = true;
+        writePartVd = true;
         %(set_reg_idx_arr)s;
         vmi = _vmi;
         _numSrcRegs = 0;
@@ -576,13 +588,15 @@ public:
     %(class_name)s(ExtMachInst _machInst, uint8_t _microIdx, VectorMicroInfo& _vmi)
     : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s, _microIdx)
     {
+        dependOldVd = true;
+        writePartVd = true;
         %(set_reg_idx_arr)s;
         vmi = _vmi;
         assert(~vmi.microVd);
         assert(~vmi.offset);
         _numSrcRegs = 0;
         _numDestRegs = 0;
-        illegalOperands = vmi.microVd >= NumVecRegs;
+        illegalOperands = vmi.microVd >= VecScalarReg0;
         if (!illegalOperands) {
             setDestRegIdx(_numDestRegs++, RegId(VecRegClass, vmi.microVd));
             _numTypedDestRegs[VecRegClass]++;
@@ -718,6 +732,8 @@ public:
     %(class_name)s(ExtMachInst _machInst, uint32_t _microIdx, VectorMicroInfo& _vmi)
     : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s, _microIdx)
     {
+        dependOldVd = true;
+        writePartVd = true;
         %(set_reg_idx_arr)s;
         vmi = _vmi;
         vmi = _vmi;
@@ -1102,6 +1118,9 @@ public:
     %(class_name)s(ExtMachInst _machInst, uint8_t _microIdx, VectorMicroInfo& _vmi)
     : VleMicroInst("%(mnemonic)s", _machInst, %(op_class)s, _microIdx)
     {
+        allowOldVdElim = false;
+        dependOldVd = true;
+        writePartVd = true;
         %(set_reg_idx_arr)s;
         vmi = _vmi;
         assert(~vmi.microVd);

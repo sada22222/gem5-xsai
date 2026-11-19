@@ -11,11 +11,13 @@
 #include <string>
 #include <vector>
 
+#include "arch/riscv/insts/vector.hh"
 #include "base/logging.hh"
 #include "base/stats/group.hh"
 #include "base/stats/info.hh"
 #include "base/trace.hh"
 #include "base/types.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "cpu/func_unit.hh"
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/cpu.hh"
@@ -24,11 +26,14 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/iew.hh"
 #include "cpu/o3/inst_queue.hh"
+#include "cpu/o3/issue_queue_dep_graph.hh"
 #include "cpu/reg_class.hh"
 #include "debug/Counters.hh"
 #include "debug/Dispatch.hh"
 #include "debug/EgDiff.hh"
 #include "debug/Schedule.hh"
+#include "debug/VectorFixedTiming.hh"
+#include "debug/VectorOldVd.hh"
 #include "enums/OpClass.hh"
 #include "params/BaseO3CPU.hh"
 #include "sim/eventq.hh"
@@ -66,6 +71,9 @@
 
 #define RF_INTID 0
 #define RF_FPID 1
+#if GEM5_ENABLE_MATRIX
+#define RF_RMISCID 2
+#endif
 
 namespace gem5
 {
@@ -211,6 +219,101 @@ classifyFdivLatency(uint64_t rawOpa, uint64_t rawOpb,
 
 } // anonymous namespace
 
+IssueQue::OldVdIgnoreResult
+IssueQue::tryIgnoreVectorOldVd(const DynInstPtr &inst, bool at_admission)
+{
+    OldVdIgnoreResult result;
+
+    if (!cpu || !cpu->enableVectorOldVdElim ||
+        inst->isSquashed() || inst->isIssued()) {
+        return result;
+    }
+
+    auto *vec_inst =
+        dynamic_cast<const RiscvISA::VectorMicroInst *>(inst->staticInst.get());
+    if (!vec_inst || vec_inst->oldDstIdx < 0 || vec_inst->vlsrcIdx < 0 ||
+        vec_inst->oldDstIdx >= inst->numSrcRegs() ||
+        vec_inst->vlsrcIdx >= inst->numSrcRegs()) {
+        return result;
+    }
+
+    const bool dispatch_load = at_admission &&
+        cpu->vectorOldVdElimMode == "load-dispatch-only" &&
+        inst->opClass() == enums::VectorUnitStrideLoad;
+    const auto stage = dispatch_load ? RiscvISA::OldVdElimStage::Dispatch :
+                                      RiscvISA::OldVdElimStage::IssueQueue;
+    if (!RiscvISA::oldVdElimModeAllows(
+            cpu->vectorOldVdElimMode, stage, inst->opClass())) {
+        return result;
+    }
+
+    auto vl_reg = inst->renamedSrcIdx(vec_inst->vlsrcIdx);
+    auto old_vd_reg = inst->renamedSrcIdx(vec_inst->oldDstIdx);
+    if (vl_reg->is(InvalidRegClass) || old_vd_reg->is(InvalidRegClass)) {
+        return result;
+    }
+    if (!cpu->hasVlSummary(vl_reg)) {
+        if (dispatch_load) {
+            DPRINTF(VectorOldVd,
+                    "decision stage=dispatch sn=%llu pc=%#x "
+                    "uop=%u ignore=0 vl_summary=0 vl_p=%u old_p=%u "
+                    "old_ready=%d\n",
+                    inst->seqNum, inst->pcState().instAddr(),
+                    inst->pcState().microPC(), vl_reg->flatIndex(),
+                    old_vd_reg->flatIndex(),
+                    inst->readySrcIdx(vec_inst->oldDstIdx));
+        }
+        return result;
+    }
+
+    const bool vl_is_nonzero = cpu->vlIsNonZero(vl_reg);
+    const bool vl_is_vlmax = cpu->vlIsVlmax(vl_reg);
+    const bool ignore = vec_inst->canIgnoreOldVd(
+        vl_is_nonzero, vl_is_vlmax, inst->vectorVstartIsZero());
+    DPRINTF(VectorOldVd,
+            "decision stage=%s sn=%llu pc=%#x ignore=%d vstart_zero=%d "
+            "vl_nonzero=%d vlmax=%d old_ready=%d\n",
+            dispatch_load ? "dispatch" : "iq",
+            inst->seqNum, inst->pcState().instAddr(), ignore,
+            inst->vectorVstartIsZero(), vl_is_nonzero, vl_is_vlmax,
+            inst->readySrcIdx(vec_inst->oldDstIdx));
+    if (!ignore) {
+        return result;
+    }
+
+    // The IQ owns the physical-register dependency edges.  Remove every
+    // matching old_vd edge before changing the source's ready/identity state;
+    // otherwise a later loadCancel/replay can reach an already-issued
+    // consumer through a stale edge.
+    const auto removed = removeDependencyEdges(
+        old_vd_reg, vec_inst->oldDstIdx, inst);
+    const bool old_vd_ready = inst->readySrcIdx(vec_inst->oldDstIdx);
+    result.oldVdWasUnready = !old_vd_ready;
+    result.oldVdWasLastSrc =
+        result.oldVdWasUnready &&
+        (inst->getNumSrcRegReady() + 1 == inst->numSrcRegs());
+
+    if (!old_vd_ready) {
+        inst->markSrcRegReady(vec_inst->oldDstIdx);
+    }
+    inst->renameSrcReg(vec_inst->oldDstIdx,
+        VirtRegId(UnifiedRenameMap::getInvalid()));
+
+    DPRINTF(Schedule,
+            "[sn:%llu] ignore old_vd src%d in issue queue when "
+            "vl_nonzero=%d vl_is_vlmax=%d.\n",
+            inst->seqNum, vec_inst->oldDstIdx,
+            vl_is_nonzero, vl_is_vlmax);
+    DPRINTF(Schedule,
+            "[sn:%llu] removed %u old_vd dependency edge(s).\n",
+            inst->seqNum, static_cast<unsigned>(removed));
+
+    inst->eliminateVectorOldVd(vec_inst->oldDstIdx);
+    result.ignored = true;
+    result.opClass = inst->opClass();
+    return result;
+}
+
 IssuePort::IssuePort(const IssuePortParams& params) : SimObject(params), rp(params.rp), fu(params.fu)
 {
     for (auto it0 : params.fu) {
@@ -329,7 +432,45 @@ IssueQue::IssueQueStats::IssueQueStats(statistics::Group* parent, IssueQue* que,
       ADD_STAT(portissued, statistics::units::Count::get(), "count each port issues"),
       ADD_STAT(portBusy, statistics::units::Count::get(), "count each port busy cycles"),
       ADD_STAT(avgInsts, statistics::units::Count::get(), "average insts"),
-      ADD_STAT(instsNum, statistics::units::Count::get(), "insts per thread")
+      ADD_STAT(instsNum, statistics::units::Count::get(), "insts per thread"),
+      ADD_STAT(vecOldVdIgnores, statistics::units::Count::get(),
+               "Number of vector old_vd operands ignored in issue queue"),
+      ADD_STAT(vecOldVdUnreadyIgnores, statistics::units::Count::get(),
+               "Number of unready vector old_vd operands ignored in issue queue"),
+      ADD_STAT(vecOldVdLastSrcIgnores, statistics::units::Count::get(),
+               "Number of vector old_vd operands that were the last unready "
+               "source ignored in issue queue"),
+      ADD_STAT(vecOldVdVectorIntegerArithIgnores,
+               statistics::units::Count::get(),
+               "Number of vector integer arithmetic old_vd operands ignored "
+               "in issue queue"),
+      ADD_STAT(vecOldVdVectorFloatArithIgnores, statistics::units::Count::get(),
+               "Number of floating-point arithmetic old_vd operands ignored"),
+      ADD_STAT(vecOldVdVectorUnitStrideLoadIgnores,
+               statistics::units::Count::get(),
+               "Number of vector unit-stride load old_vd operands ignored "
+               "in issue queue"),
+      ADD_STAT(vecOldVdOtherVectorMemoryIgnores,
+               statistics::units::Count::get(),
+               "Number of other vector memory old_vd operands ignored in "
+               "issue queue"),
+      ADD_STAT(vecOldVdOtherOpClassIgnores, statistics::units::Count::get(),
+               "Number of other-opclass old_vd operands ignored in issue "
+               "queue"),
+      ADD_STAT(vectorFixedIssueDelayedInsts, statistics::units::Count::get(),
+               "Vector instructions charged a fixed first-ready delay"),
+      ADD_STAT(vectorFixedIssueDelayedLoads, statistics::units::Count::get(),
+               "Vector loads charged a fixed first-ready delay"),
+      ADD_STAT(vectorFixedIssueDelayedStores, statistics::units::Count::get(),
+               "Vector stores charged a fixed first-ready delay"),
+      ADD_STAT(vectorFixedIssueDelayedScalarFP, statistics::units::Count::get(),
+               "Vector arithmetic micro-ops charged scalar FP preparation"),
+      ADD_STAT(vectorFixedIssueDelayCycles, statistics::units::Cycle::get(),
+               "Sum of configured first-ready delays, not exposed stall cycles"),
+      ADD_STAT(vectorFixedIssueSquashedInsts, statistics::units::Count::get(),
+               "Pending fixed issue delays removed by squash"),
+      ADD_STAT(vectorFixedIssueQueueOccupancy, statistics::units::Count::get(),
+               "Sum of pending fixed issue delay entries per IQ tick")
 {
     insertDist.init(que->inports + 1).flags(statistics::nozero);
     issueDist.init(que->outports + 1).flags(statistics::nozero);
@@ -359,6 +500,8 @@ IssueQue::IssueQue(const IssueQueParams& params)
       vectorStoreSplitStates(params.vectorSplitUnits),
       vectorReadyQEvent([this]() { processVectorReadyQ(); },
                         csprintf("%s.vectorReadyQEvent", params.name)),
+      vectorFixedIssueEvent([this]() { processFixedVectorIssueQ(); },
+                            csprintf("%s.vectorFixedIssueEvent", params.name)),
       selector(params.sel)
 {
     panic_if(vectorSplitUnits == 0,
@@ -379,7 +522,13 @@ IssueQue::IssueQue(const IssueQueParams& params)
 
     intRdRfTPI.resize(outports);
     fpRdRfTPI.resize(outports);
+#if GEM5_ENABLE_MATRIX
+    rMiscRdRfTPI.resize(outports);
+#endif
     intWrRfTPI.resize(outports);
+#if GEM5_ENABLE_MATRIX
+    rMiscWrRfTPI.resize(outports);
+#endif
 
     readyQs.resize(outports, nullptr);
 
@@ -406,6 +555,10 @@ IssueQue::IssueQue(const IssueQueParams& params)
             if (is_wr) {
                 if (rf_type == RF_INTID) {
                     intWrRfTPI[i].push_back(rf_typeportid_pair);
+#if GEM5_ENABLE_MATRIX
+                } else if (rf_type == RF_RMISCID) {
+                    rMiscWrRfTPI[i].push_back(rf_typeportid_pair);
+#endif
                 } else {
                     panic("%s: Unknown write RF type %d\n", iqname, rf_type);
                 }
@@ -419,6 +572,10 @@ IssueQue::IssueQue(const IssueQueParams& params)
                     intRdRfTPI[i].push_back(rf_typeportid_pair);
                 } else if (rf_type == RF_FPID) {
                     fpRdRfTPI[i].push_back(rf_typeportid_pair);
+#if GEM5_ENABLE_MATRIX
+                } else if (rf_type == RF_RMISCID) {
+                    rMiscRdRfTPI[i].push_back(rf_typeportid_pair);
+#endif
                 } else {
                     panic("%s: Unknown RF type %d\n", iqname, rf_type);
                 }
@@ -484,6 +641,12 @@ void
 IssueQue::setCPU(CPU* cpu)
 {
     this->cpu = cpu;
+    const auto& params =
+        dynamic_cast<const BaseO3CPUParams&>(cpu->params());
+    vectorAddressPrepareDelay = params.vectorAddressPrepareDelay;
+    vectorLoadIssueDelay = params.vectorLoadIssueDelay;
+    vectorStoreIssueDelay = params.vectorStoreIssueDelay;
+    vectorScalarPrepareDelay = params.vectorScalarPrepareDelay;
     _name = cpu->name() + ".scheduler." + getName();
     iqstats = new IssueQueStats(cpu, this, "scheduler." + this->getName());
     iqstats->instsNum.init(cpu->numThreads);
@@ -510,6 +673,53 @@ IssueQue::setCPU(CPU* cpu)
         warn("%s: SMT IQ policy %d is unsupported; using Dynamic sharing",
              iqname, static_cast<int>(smtIQPolicy));
         smtIQPolicy = SMTQueuePolicy::Dynamic;
+    }
+}
+
+std::size_t
+IssueQue::removeDependencyEdges(const PhysRegIdPtr &phys_reg,
+                                uint8_t src_idx,
+                                const DynInstPtr &consumer)
+{
+    if (!phys_reg || phys_reg->isFixedMapping() ||
+        phys_reg->flatIndex() >= subDepGraph.size()) {
+        return 0;
+    }
+
+    return detail::eraseDependencyEdges(subDepGraph[phys_reg->flatIndex()],
+                                        src_idx, consumer);
+}
+
+void
+IssueQue::recordOldVdIgnore(const OldVdIgnoreResult &result)
+{
+    if (!result.ignored) {
+        return;
+    }
+
+    ++iqstats->vecOldVdIgnores;
+    if (result.oldVdWasUnready) {
+        ++iqstats->vecOldVdUnreadyIgnores;
+    }
+    if (result.oldVdWasLastSrc) {
+        ++iqstats->vecOldVdLastSrcIgnores;
+    }
+    switch (RiscvISA::classifyOldVdOpClass(result.opClass)) {
+      case RiscvISA::OldVdOpClassBucket::VectorIntegerArith:
+        ++iqstats->vecOldVdVectorIntegerArithIgnores;
+        break;
+      case RiscvISA::OldVdOpClassBucket::VectorFloatArith:
+        ++iqstats->vecOldVdVectorFloatArithIgnores;
+        break;
+      case RiscvISA::OldVdOpClassBucket::VectorUnitStrideLoad:
+        ++iqstats->vecOldVdVectorUnitStrideLoadIgnores;
+        break;
+      case RiscvISA::OldVdOpClassBucket::OtherVectorMemory:
+        ++iqstats->vecOldVdOtherVectorMemoryIgnores;
+        break;
+      case RiscvISA::OldVdOpClassBucket::Other:
+        ++iqstats->vecOldVdOtherOpClassIgnores;
+        break;
     }
 }
 
@@ -569,7 +779,8 @@ IssueQue::addToFu(const DynInstPtr& inst)
 bool
 IssueQue::isVectorNonContinuousMemInst(const DynInstPtr& inst) const
 {
-    return inst && inst->isVector() && inst->isMemRef() && !inst->isSquashed() &&
+    return !scheduler->usesSharedVectorVlsu() &&
+           inst && inst->isVector() && inst->isMemRef() && !inst->isSquashed() &&
            inst->opClass() != enums::VectorUnitStrideLoad;
 }
 
@@ -955,6 +1166,8 @@ IssueQue::issueToFu()
             (inst->isLoad() && (issuedLoad >= numLoadPipe)) ||
             (inst->isStore() && (issuedStore >= numStorePipe)) || blockLoad;
         if (issueOccupied) {
+            scheduler->releaseFixedVectorFu(inst);
+            scheduler->cancelVectorDatapath(inst);
             if (scheduler->enableFpSpecWakeup &&
                 scheduler->fpRecords.count(inst->seqNum)) {
                 scheduler->fpCancel(inst);
@@ -969,6 +1182,8 @@ IssueQue::issueToFu()
             continue;
         }
         if (!scheduler->fpAdmission(inst) || !checkScoreboard(inst)) {
+            scheduler->releaseFixedVectorFu(inst);
+            scheduler->cancelVectorDatapath(inst);
             continue;
         }
 
@@ -1084,7 +1299,13 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
         DPRINTF(Schedule, "was %s woken by p%lu [sn:%llu]\n", speculative ? "spec" : "wb", dst->flatIndex(),
                 inst->seqNum);
         auto& depgraph = subDepGraph[dst->flatIndex()];
-        for (auto& it : depgraph) {
+        // Only the enabled path may erase edges while walking this graph.
+        std::vector<std::pair<uint8_t, DynInstPtr>> snapshot;
+        if (cpu->enableVectorOldVdElim) {
+            snapshot = depgraph;
+        }
+        const auto& dependents = cpu->enableVectorOldVdElim ? snapshot : depgraph;
+        for (const auto& it : dependents) {
             int srcIdx = it.first;
             auto& consumer = it.second;
             if(consumer->threadNumber == inst->threadNumber){
@@ -1092,9 +1313,27 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
                     scheduler->fpProducer(inst) && scheduler->fpConsumer(consumer, srcIdx))
                     continue;
                 if (consumer->readySrcIdx(srcIdx)) {
+                    if (!speculative && !consumer->isScheduled() &&
+                        !consumer->isIssued()) {
+                        const auto ignored = tryIgnoreVectorOldVd(consumer);
+                        if (ignored.ignored) {
+                            recordOldVdIgnore(ignored);
+                            addIfReady(consumer);
+                        }
+                    }
                     continue;
                 }
                 consumer->markSrcRegReady(srcIdx);
+                const bool vl_source = scheduler->enableVectorVlSharing &&
+                    consumer->staticInst->srcRegIdx(srcIdx) == RiscvISA::VecRenamedVLReg;
+                if (scheduler->enableVectorRfSharing &&
+                    (dst->isVecReg() || vl_source)) {
+                    if (consumer->vectorSourceForwardUntil.empty())
+                        consumer->vectorSourceForwardUntil.resize(consumer->numSrcRegs(), 0);
+                    consumer->vectorSourceForwardUntil[srcIdx] = speculative ?
+                        cpu->clockEdge(Cycles(2)) : 0;
+                }
+
 
                 scheduler->stats.lldpWakeups++;
                 const bool arithmetic = !inst->isMemRef() &&
@@ -1147,6 +1386,16 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
                 }
 
                 DPRINTF(Schedule, "[sn:%llu] src%d was woken\n", consumer->seqNum, srcIdx);
+#if GEM5_ENABLE_MATRIX
+                if (inst->isMatrixInst() || consumer->isMatrixInst()) {
+                    DPRINTF(Schedule,
+                            "Matrix wakeup %s via p%lu: producer [sn:%llu] -> "
+                            "consumer [sn:%llu] in %s src%d\n",
+                            speculative ? "spec" : "wb",
+                            dst->flatIndex(), inst->seqNum, consumer->seqNum,
+                            getName(), srcIdx);
+                }
+#endif
                 addIfReady(consumer);
             }
         }
@@ -1158,12 +1407,121 @@ IssueQue::wakeUpDependents(const DynInstPtr& inst, bool speculative)
 }
 
 void
+IssueQue::scheduleFixedVectorIssueEvent()
+{
+    if (vectorFixedIssueQ.empty()) {
+        if (vectorFixedIssueEvent.scheduled()) {
+            cpu->deschedule(vectorFixedIssueEvent);
+        }
+        return;
+    }
+    const Tick when = std::max(curTick(), vectorFixedIssueQ.begin()->first);
+    if (vectorFixedIssueEvent.scheduled()) {
+        if (vectorFixedIssueEvent.when() != when) {
+            cpu->reschedule(vectorFixedIssueEvent, when);
+        }
+    } else {
+        cpu->schedule(vectorFixedIssueEvent, when);
+    }
+}
+
+Cycles
+IssueQue::fixedVectorIssueDelay(const DynInstPtr& inst) const
+{
+    if (!inst->isVector() ||
+        (vectorAddressPrepareDelay == Cycles(0) &&
+         vectorLoadIssueDelay == Cycles(0) &&
+         vectorStoreIssueDelay == Cycles(0) &&
+         vectorScalarPrepareDelay == Cycles(0))) {
+        return Cycles(0);
+    }
+    if (inst->isMemRef() && (inst->isLoad() || inst->isStore())) {
+        Cycles delay = inst->isLoad() ? vectorLoadIssueDelay :
+                                         vectorStoreIssueDelay;
+        for (int i = 0; i < inst->numSrcRegs(); ++i) {
+            if (inst->srcRegIdx(i).classValue() == IntRegClass) {
+                delay += vectorAddressPrepareDelay;
+                break;
+            }
+        }
+        return delay;
+    }
+    if (inst->staticInst->isMicroop() && !inst->isMemRef()) {
+        for (int i = 0; i < inst->numSrcRegs(); ++i) {
+            if (inst->srcRegIdx(i).classValue() == FloatRegClass) {
+                return vectorScalarPrepareDelay;
+            }
+        }
+    }
+    return Cycles(0);
+}
+
+bool
+IssueQue::deferFixedVectorIssue(const DynInstPtr& inst)
+{
+    const Cycles delay = fixedVectorIssueDelay(inst);
+    if (delay == Cycles(0)) {
+        return false;
+    }
+    auto existing = vectorFixedIssueReadyTicks.find(inst->seqNum);
+    if (existing != vectorFixedIssueReadyTicks.end()) {
+        return curTick() < existing->second;
+    }
+    const Tick ready_tick = cpu->clockEdge(delay);
+    vectorFixedIssueReadyTicks.emplace(inst->seqNum, ready_tick);
+    vectorFixedIssueQ.emplace(ready_tick, inst);
+    ++iqstats->vectorFixedIssueDelayedInsts;
+    if (inst->isLoad()) {
+        ++iqstats->vectorFixedIssueDelayedLoads;
+    } else if (inst->isStore()) {
+        ++iqstats->vectorFixedIssueDelayedStores;
+    } else {
+        ++iqstats->vectorFixedIssueDelayedScalarFP;
+    }
+    iqstats->vectorFixedIssueDelayCycles += static_cast<uint64_t>(delay);
+    DPRINTF(VectorFixedTiming,
+            "stage=issue event=enqueue sn=%llu pc=%#lx cycles=%llu ready=%llu\n",
+            inst->seqNum, inst->pcState().instAddr(),
+            static_cast<uint64_t>(delay), ready_tick);
+    scheduleFixedVectorIssueEvent();
+    return true;
+}
+
+void
+IssueQue::processFixedVectorIssueQ()
+{
+    cpu->wakeCPU();
+    cpu->activateStage(CPU::IEWIdx);
+    while (!vectorFixedIssueQ.empty() &&
+           vectorFixedIssueQ.begin()->first <= curTick()) {
+        auto it = vectorFixedIssueQ.begin();
+        auto inst = it->second;
+        const Tick deadline = it->first;
+        vectorFixedIssueQ.erase(it);
+        if (inst->isSquashed()) {
+            vectorFixedIssueReadyTicks.erase(inst->seqNum);
+            ++iqstats->vectorFixedIssueSquashedInsts;
+            continue;
+        }
+        DPRINTF(VectorFixedTiming,
+                "stage=issue event=expire sn=%llu pc=%#lx ready=%llu "
+                "sources_ready=%u\n", inst->seqNum,
+                inst->pcState().instAddr(), deadline, inst->readyToIssue());
+        // Speculative producers may have been cancelled while this timer
+        // was pending. addIfReady rechecks their real dependency state.
+        addIfReady(inst);
+    }
+    scheduleFixedVectorIssueEvent();
+}
+
+void
 IssueQue::addIfReady(const DynInstPtr& inst)
 {
     if (inst->isIssued()) {
         return;
     }
 
+    recordOldVdIgnore(tryIgnoreVectorOldVd(inst));
     if (inst->readyToIssue()) {
         if (inst->readyTick == -1) {
             inst->readyTick = curTick();
@@ -1182,6 +1540,9 @@ IssueQue::addIfReady(const DynInstPtr& inst)
 
 
 
+        if (deferFixedVectorIssue(inst)) {
+            return;
+        }
         DPRINTF(Schedule, "[sn:%llu] add to readyInstsQue\n", inst->seqNum);
         inst->clearCancel();
         if (!inst->inReadyQ()) {
@@ -1202,6 +1563,10 @@ IssueQue::cancel(const DynInstPtr& inst)
 
     scheduler->fpCancel(inst);
     inst->setCancel();
+    scheduler->releaseVectorDivide(inst, false);
+    scheduler->cancelVectorDatapath(inst);
+    scheduler->cancelVectorVlsuFront(inst);
+    scheduler->releaseFixedVectorFu(inst);
     if (inst->isScheduled() && !opPipelined[inst->opClass()]) {
         inst->clearScheduled();
         portBusy[inst->issueportid] = 0;
@@ -1246,6 +1611,9 @@ IssueQue::selectInst()
             if (!(portBusy[pi] & busy_bit)) {
                 DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
                 // get regfile write port
+#if GEM5_ENABLE_MATRIX
+                unsigned rMiscWrIdx = 0;
+#endif
                 for (int i = 0; i < inst->numDestRegs(); i++) {
                     auto pdst = inst->renamedDestIdx(i);
                     if (pdst->isFixedMapping()) [[unlikely]]
@@ -1255,11 +1623,21 @@ IssueQue::selectInst()
                     if (pdst->isIntReg() && intWrRfTPI[pi].size() > i) {
                         rfTypePortId = intWrRfTPI[pi][i];
                         scheduler->useRfWrPort(inst, pdst, rfTypePortId.first, rfTypePortId.second);
+#if GEM5_ENABLE_MATRIX
+                    } else if (pdst->is(RMiscRegClass) &&
+                               rMiscWrRfTPI[pi].size() > rMiscWrIdx) {
+                        rfTypePortId = rMiscWrRfTPI[pi][rMiscWrIdx++];
+                        scheduler->useRfWrPort(
+                            inst, pdst, rfTypePortId.first, rfTypePortId.second);
+#endif
                     }
                 }
 
 
                 // get regfile read port
+#if GEM5_ENABLE_MATRIX
+                unsigned rMiscRdIdx = 0;
+#endif
                 for (int i = 0; i < inst->numSrcRegs(); i++) {
                     PhysRegIdPtr psrc = inst->renamedSrcIdx(i);
                     if (psrc->isFixedMapping())
@@ -1279,6 +1657,13 @@ IssueQue::selectInst()
                     } else if (psrc->isFloatReg() && fpRdRfTPI[pi].size() > i) {
                         rfTypePortId = fpRdRfTPI[pi][i];
                         scheduler->useRfRdPort(inst, psrc, rfTypePortId.first, rfTypePortId.second);
+#if GEM5_ENABLE_MATRIX
+                    } else if (psrc->is(RMiscRegClass) &&
+                               rMiscRdRfTPI[pi].size() > rMiscRdIdx) {
+                        rfTypePortId = rMiscRdRfTPI[pi][rMiscRdIdx++];
+                        scheduler->useRfRdPort(
+                            inst, psrc, rfTypePortId.first, rfTypePortId.second);
+#endif
                     }
                 }
 
@@ -1335,7 +1720,28 @@ IssueQue::scheduleInst()
             assert(inst->readyToIssue());
 
             READYQ_PUSH(inst);
+        } else if (!scheduler->admitVectorDatapath(inst)) {
+            READYQ_PUSH(inst);
+        } else if (!scheduler->admitFixedVectorFu(inst)) {
+            READYQ_PUSH(inst);
+        } else if (!scheduler->admitVectorUnitStrideLoad(inst)) {
+            // Shared VLSU admission is independent of this physical load IQ.
+            // Keep the existing IQ entry and retry through normal selection.
+            READYQ_PUSH(inst);
+        } else if (!scheduler->admitVectorTiming(inst)) {
+            READYQ_PUSH(inst);
+        } else if (!scheduler->admitVectorVlsuFront(inst)) {
+            READYQ_PUSH(inst);
+        } else if (!cpu->getIEW()->admitVectorMerge(inst)) {
+            // Reserve after split preparation, at the issue grant. A younger
+            // pre-split owner could otherwise hold capacity while an older
+            // selected request prevents it from reaching this same port.
+            // Native memory replays retain and reuse the granted reservation.
+            READYQ_PUSH(inst);
         } else [[likely]] {
+            scheduler->commitVectorDatapath(inst);
+            scheduler->commitFixedVectorFu(inst);
+            scheduler->commitVectorVlsuFront(inst);
             DPRINTF(Schedule, "[sn:%llu] no conflict, scheduled\n", inst->seqNum);
             iqstats->portissued[pi]++;
             inst->setScheduled();
@@ -1344,7 +1750,9 @@ IssueQue::scheduleInst()
 
             if (!opPipelined[inst->opClass()]) {
                 portBusy[pi] = -1ll;
-            } else if (scheduler->getOutputDistance(inst) > 1 && inst->numDestRegs() > 0) {
+            } else if (!scheduler->isSemanticVectorDivide(inst) &&
+                       scheduler->getOutputDistance(inst) > 1 &&
+                       inst->numDestRegs() > 0) {
                 portBusy[pi] |= 1ll << scheduler->getOutputDistance(inst);
             }
 
@@ -1360,6 +1768,7 @@ void
 IssueQue::tick()
 {
     iqstats->avgInsts = instNum;
+    iqstats->vectorFixedIssueQueueOccupancy += vectorFixedIssueQ.size();
 
     if (instNumInsert > 0) {
         iqstats->insertDist[instNumInsert]++;
@@ -1429,6 +1838,13 @@ IssueQue::insert(const DynInstPtr& inst)
         incInIQInstsCounter(inst->threadNumber);
     }
     scheduler->fpInsert(inst);
+    // IEW's serialization gate has completed before IQ admission. Capture
+    // vstart here if rename could not prove it before an older CSR committed.
+    if (cpu->enableVectorOldVdElim && inst->isVector() &&
+        !inst->isVectorOldVdEliminated()) {
+        inst->captureVectorVstart(
+            inst->tcBase()->readMiscReg(RiscvISA::MISCREG_VSTART) == 0);
+    }
     bool addToDepGraph = false;
     for (int i = 0; i < inst->numSrcRegs(); i++) {
         auto src = inst->renamedSrcIdx(i);
@@ -1440,12 +1856,25 @@ IssueQue::insert(const DynInstPtr& inst)
                     inst->markSrcRegReady(i);
                 }
                 DPRINTF(Schedule, "[sn:%llu] src p%d add to depGraph\n", inst->seqNum, src->flatIndex());
+#if GEM5_ENABLE_MATRIX
+                if (inst->isMatrixInst()) {
+                    DPRINTF(Schedule,
+                            "Matrix depGraph insert [sn:%llu] iq=%s src%d "
+                            "waiting on p%lu\n",
+                            inst->seqNum, iqname, i, src->flatIndex());
+                }
+#endif
                 subDepGraph[src->flatIndex()].push_back({i, inst});
                 addToDepGraph = true;
             }
         }
     }
 
+    // Admission is the load's sole elimination opportunity in the selective
+    // mode. Later VL wakeups and addIfReady calls use the IssueQueue stage;
+    // native memory replays do not repeat this insertion. Matching the source
+    // slot preserves aliased true operands in this bucket.
+    recordOldVdIgnore(tryIgnoreVectorOldVd(inst, true));
     if (!addToDepGraph) {
         assert(inst->readyToIssue());
     }
@@ -1510,6 +1939,7 @@ IssueQue::doCommit(const InstSeqNum seqNum, ThreadID tid)
         if (inst->threadNumber == tid && inst->seqNum <= seqNum) {
             assert(inst->isIssued());
             scheduler->fpForget(inst);
+            vectorFixedIssueReadyTicks.erase(inst->seqNum);
             vectorReadyQSeqs.erase(inst->seqNum);
             eraseVectorSplitBlocker(inst->seqNum);
             it = instList.erase(it);
@@ -1531,6 +1961,7 @@ IssueQue::doSquash(SquashInfo squashInfo)
         if (((*it)->seqNum > squashInfo.squashSn) && ((*it)->threadNumber == squashInfo.squashTid)) {
             scheduler->fpCancel(*it, true);
             scheduler->fpForget(*it);
+            vectorFixedIssueReadyTicks.erase((*it)->seqNum);
             if (!(*it)->isIssued()) {
                 if (hasInstsCounter()) {
                     decInIQInstsCounter((*it)->threadNumber);
@@ -1555,6 +1986,21 @@ IssueQue::doSquash(SquashInfo squashInfo)
         }
     }
 
+    for (auto it = vectorFixedIssueQ.begin();
+         it != vectorFixedIssueQ.end();) {
+        const auto& inst = it->second;
+        if (inst->threadNumber == squashInfo.squashTid &&
+            inst->seqNum > squashInfo.squashSn) {
+            ++iqstats->vectorFixedIssueSquashedInsts;
+            DPRINTF(VectorFixedTiming,
+                    "stage=issue event=squash sn=%llu pc=%#lx\n",
+                    inst->seqNum, inst->pcState().instAddr());
+            it = vectorFixedIssueQ.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    scheduleFixedVectorIssueEvent();
     for (int i = 0; i <= getIssueStages(); i++) {
         int size = inflightIssues[-i].size;
         for (int j = 0; j < size; j++) {
@@ -1657,8 +2103,94 @@ Scheduler::SchedulerStats::SchedulerStats(statistics::Group* parent)
       ADD_STAT(lldpChainLengths, statistics::units::Count::get(),
                "Complete LLDP chains by length"),
       ADD_STAT(lldpArithmeticTypes, statistics::units::Count::get(),
-               "Arithmetic operation classes in LLDP chains")
+               "Arithmetic operation classes in LLDP chains"),
+      ADD_STAT(vectorSemanticTimingInsts, statistics::units::Count::get(),
+               "Vector data uops admitted with semantic FU timing"),
+      ADD_STAT(vectorSemanticTimingResultCycles, statistics::units::Cycle::get(),
+               "Sum of semantic FU-input to result cycles at admission"),
+      ADD_STAT(vectorRfBlocked, statistics::units::Count::get(),
+               "Selected attempts rejected by vector RF slots"),
+      ADD_STAT(vectorRfReadSlots, statistics::units::Count::get(),
+               "Attempted physical vector source-slot reads"),
+      ADD_STAT(vectorRfForwardSources, statistics::units::Count::get(),
+               "Sources supplied by recent-result bypass"),
+      ADD_STAT(vectorVlReadSlots, statistics::units::Count::get(),
+               "Selected VL RF read attempts"),
+      ADD_STAT(vectorVlReadBlocked, statistics::units::Count::get(),
+               "Selected attempts rejected by a shared VL read slot"),
+      ADD_STAT(vectorKeepVlGrants, statistics::units::Count::get(),
+               "Keep-VL VSET VFEX grants"),
+      ADD_STAT(vectorKeepVlWritebacks, statistics::units::Count::get(),
+               "Keep-VL VSET physical VL writebacks"),
+      ADD_STAT(vectorWbIssueBlocked, statistics::units::Count::get(),
+               "Selected attempts rejected by future vector WB"),
+      ADD_STAT(vectorWbResultBlocked, statistics::units::Count::get(),
+               "Vector results retried for a shared WB port"),
+      ADD_STAT(vectorWbGrants, statistics::units::Count::get(),
+               "Actual vector WB port grants"),
+      ADD_STAT(vectorOperandStageInsts, statistics::units::Count::get(),
+               "First preparations including vector operand stages"),
+      ADD_STAT(vectorFixedFuStarts, statistics::units::Count::get(),
+               "Actual fixed vector FU starts by shared physical unit"),
+      ADD_STAT(vectorFixedFuBlocked, statistics::units::Count::get(),
+               "Selected fixed vector grants blocked by semantic type"),
+      ADD_STAT(vectorFixedFuGrants, statistics::units::Count::get(),
+               "Accepted shared fixed vector FU launch reservations"),
+      ADD_STAT(vectorFixedFuCanceledGrants, statistics::units::Count::get(),
+               "Fixed FU reservations removed by cancel or native retry"),
+      ADD_STAT(vectorFixedFuSquashedGrants, statistics::units::Count::get(),
+               "Fixed FU reservations removed by squash"),
+      ADD_STAT(vectorDivideAdmissions, statistics::units::Count::get(),
+               "Shared vector divider execution/input reservation grants"),
+      ADD_STAT(vectorDivideStarts, statistics::units::Count::get(),
+               "Actual FU starts from shared integer/FP divide/sqrt resources"),
+      ADD_STAT(vectorDivideInputWaitCycles, statistics::units::Cycle::get(),
+               "Cycles with a nominal-ready divider waiting in its input slot"),
+      ADD_STAT(vectorDivideExecutionBusyCycles, statistics::units::Cycle::get(),
+               "Resource cycles from actual FU take through result handshake, "
+               "excluding the next ready edge; summed across shared units"),
+      ADD_STAT(vectorDivideCanceledReservations, statistics::units::Count::get(),
+               "Divider reservations physically removed by cancellation, once per owner"),
+      ADD_STAT(vectorDivideSquashedReservations, statistics::units::Count::get(),
+               "Divider reservations physically removed by squash, once per owner"),
+      ADD_STAT(vectorDivideBusyBlocked, statistics::units::Count::get(),
+               "Selected vector divider attempts blocked by occupied tokens"),
+      ADD_STAT(vectorDivideOperandBlocked, statistics::units::Count::get(),
+               "Selected vector divider attempts waiting for actual operand values"),
+      ADD_STAT(vectorVlsuFrontAdmissions, statistics::units::Count::get(),
+               "Shared vector load/store first frontend grants"),
+      ADD_STAT(vectorVlsuFrontBlocked, statistics::units::Count::get(),
+               "Shared frontend lane, depth or headroom rejections"),
+      ADD_STAT(vectorVlsuWatermarkBlocked, statistics::units::Count::get(),
+               "New load grants blocked by merge watermark or ordered head rule"),
+      ADD_STAT(vectorVlsuReplayBypasses, statistics::units::Count::get(),
+               "Native vector replay arrivals bypassing paid split preparation"),
+      ADD_STAT(vectorVlsuNativeStarts, statistics::units::Count::get(),
+               "First vector frontend owners consumed by native memory"),
+      ADD_STAT(vectorVlsuNativeBlocked, statistics::units::Count::get(),
+               "Ready frontend checks rejected by occupied native memory ports"),
+      ADD_STAT(vectorVlsuFrontCanceled, statistics::units::Count::get(),
+               "Frontend reservations canceled or squashed before native start"),
+      ADD_STAT(vectorVlsuFrontOccupancy, statistics::units::Count::get(),
+               "Sum of shared load/store frontend scheduling/preparation occupancy"),
+      ADD_STAT(vectorUnitStrideLoadAdmissions, statistics::units::Count::get(),
+               "First unit-stride vector load admission quota grants"),
+      ADD_STAT(vectorUnitStrideLoadAdmissionBlocked,
+               statistics::units::Count::get(),
+               "Selected unit-stride vector load attempts blocked by shared quota"),
+      ADD_STAT(vectorUnitStrideLoadEarlyWakeupsSuppressed,
+               statistics::units::Count::get(),
+               "Native early wakeups suppressed for response-staged vector loads")
 {
+    vectorFixedFuStarts.init(4);
+    for (unsigned i = 0; i < 4; ++i)
+        vectorFixedFuStarts.subname(i, csprintf("VFEX%u", i));
+    vectorFixedFuBlocked.init(13);
+    const char* fixed_fu_names[] = {"none", "int_alu", "int_mul", "permute",
+        "misc", "fp_alu", "fp_mul_fma", "fp_convert", "fp_exp",
+        "int_div", "fp_div", "fp_sqrt", "keep_vl"};
+    for (unsigned i = 0; i < 13; ++i)
+        vectorFixedFuBlocked.subname(i, fixed_fu_names[i]);
     lldpChainLengths.init(1, 64, 1).flags(statistics::nozero);
     lldpArithmeticTypes.init(5).flags(statistics::nozero);
     const char *names[] = {"add_sub", "shift", "logic", "mul_div", "other"};
@@ -1763,6 +2295,14 @@ Scheduler::Scheduler(const SchedulerParams& params)
                 rdRfportChecker[typePortId.first] += 1;
             }
         }
+#if GEM5_ENABLE_MATRIX
+        for (auto& rfTypePortId : issueQues[i]->rMiscRdRfTPI) {
+            for (auto& typePortId : rfTypePortId) {
+                maxRdTypePortId = std::max(maxRdTypePortId, typePortId.first);
+                rdRfportChecker[typePortId.first] += 1;
+            }
+        }
+#endif
 
         // write port check
         for (auto& rfTypePortId : issueQues[i]->intWrRfTPI) {
@@ -1771,6 +2311,14 @@ Scheduler::Scheduler(const SchedulerParams& params)
                 wrRfportChecker[typePortId.first] += 1;
             }
         }
+#if GEM5_ENABLE_MATRIX
+        for (auto& rfTypePortId : issueQues[i]->rMiscWrRfTPI) {
+            for (auto& typePortId : rfTypePortId) {
+                maxWrTypePortId = std::max(maxWrTypePortId, typePortId.first);
+                wrRfportChecker[typePortId.first] += 1;
+            }
+        }
+#endif
     }
 
     // check whether equality
@@ -1930,6 +2478,71 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
     const auto& cpuParams =
         dynamic_cast<const BaseO3CPUParams&>(cpu->params());
     smtIQPolicy = cpuParams.smtIQPolicy;
+    enableVectorVlsuFrontend = cpuParams.enableVectorVlsuFrontend;
+    if (enableVectorVlsuFrontend) {
+        panic_if(!cpuParams.vectorMergeBufferEntries ||
+                 !cpuParams.vectorVlsuIssueWidth ||
+                 !cpuParams.vectorVlsuOldestReserve ||
+                 cpuParams.vectorVlsuOldestReserve > cpuParams.vectorVlsuLoadEntries ||
+                 cpuParams.vectorVlsuOldestReserve > cpuParams.vectorVlsuStoreEntries,
+                 "Shared vector VLSU requires merge and bounded nonzero lane/depth/headroom");
+        panic_if(cpuParams.vectorAddressPrepareDelay != Cycles(0) ||
+                 cpuParams.vectorLoadIssueDelay != Cycles(0) ||
+                 cpuParams.vectorStoreIssueDelay != Cycles(0),
+                 "Shared VLSU cannot overlap legacy fixed vector issue delays");
+        vectorVlsuIssueWidth = cpuParams.vectorVlsuIssueWidth;
+        vectorVlsuLoadLowWatermark = cpuParams.vectorVlsuLoadLowWatermark;
+        vectorVlsuSplitLatency = cpuParams.vectorVlsuSplitLatency;
+        vectorVlsuFront = std::make_unique<VectorVlsuFront<DynInstPtr>>(
+            cpuParams.vectorVlsuLoadEntries, cpuParams.vectorVlsuStoreEntries,
+            vectorVlsuIssueWidth, cpuParams.vectorVlsuOldestReserve);
+        vectorVlsuNativeBudget = std::make_unique<VectorVlsuNativeBudget>(
+            loadPipeCount, storePipeCount, vectorVlsuIssueWidth);
+    }
+    enableVectorRfSharing = cpuParams.enableVectorRfSharing;
+    enableVectorVlSharing = cpuParams.enableVectorVlSharing;
+    panic_if(enableVectorVlSharing && !enableVectorRfSharing,
+             "VL read sharing requires vector RF sharing");
+    enableVectorWbSharing = cpuParams.enableVectorWbSharing;
+    vectorVlsuOperandStages = cpuParams.vectorVlsuOperandStages;
+    panic_if((enableVectorRfSharing || enableVectorWbSharing) &&
+             !cpuParams.enableVectorFixedFuSharing,
+             "Vector datapath sharing requires semantic fixed-FU identity");
+    panic_if(enableVectorWbSharing &&
+             (cpuParams.vectorArithResultToWritebackDelay != Cycles(1) ||
+              cpuParams.vectorMemResultToWritebackDelay != Cycles(1)),
+             "Vector WB sharing requires the validated result-to-WB1 boundary");
+    panic_if(vectorVlsuOperandStages > Cycles(0) && !enableVectorVlsuFrontend,
+             "Vector operand stages require shared bounded VLSU");
+    enableVectorFixedFuSharing = cpuParams.enableVectorFixedFuSharing;
+    if (enableVectorFixedFuSharing) {
+        unsigned vector_iqs = 0;
+        for (auto* iq : issueQues) {
+            if (iq->iqname.rfind("vecIQ", 0) != 0) continue;
+            ++vector_iqs;
+            panic_if(iq->getIssueStages() != 3 || iq->outports != 1,
+                     "Shared fixed vector FUs require native one-port, three-stage vector IQs");
+        }
+        panic_if(vector_iqs != 4,
+                 "Shared fixed vector FUs require the retained four native vector IQs");
+    }
+    enableVectorSemanticTiming = cpuParams.enableVectorSemanticTiming;
+    panic_if(enableVectorSemanticTiming &&
+             (!cpuParams.vectorDivideUnits ||
+              cpuParams.vectorDivideInputEntries > 1),
+             "Semantic vector timing requires divider units and 0/1 input entries");
+    vectorDivideResources.clear();
+    if (enableVectorSemanticTiming) {
+        vectorDivideResources.reserve(cpuParams.vectorDivideUnits);
+        for (unsigned i = 0; i < cpuParams.vectorDivideUnits; ++i)
+            vectorDivideResources.emplace_back(1 + cpuParams.vectorDivideInputEntries);
+    }
+    vectorArithCompletionDelay = cpuParams.vectorArithCompletionDelay;
+    vectorUnitStrideLoadIssueWidth = cpuParams.vectorUnitStrideLoadIssueWidth;
+    delayVectorUnitStrideLoadWakeup =
+        cpuParams.vectorUnitStrideLoadResponseDelay > Cycles(0);
+    vectorUnitStrideLoadAdmissions = 0;
+    vectorUnitStrideLoadAdmissionTick = curTick();
     enableSpMT = cpuParams.enableSpMT;
     if (enableSpMT) {
         panic_if(cpuParams.numThreads != 2,
@@ -1984,6 +2597,50 @@ Scheduler::setAllScoreBoard(PhysRegIdPtr reg) {
 void
 Scheduler::addToFU(const DynInstPtr& inst)
 {
+    if (isVectorVlsuInst(inst)) {
+        if (!inst->vectorVlsuFrontStarted) {
+            if (inst->isSquashed() || inst->canceled()) {
+                cancelVectorVlsuFront(inst);
+                return;
+            }
+            panic_if(!vectorVlsuFront->arrive(inst->seqNum,
+                        cpu->clockEdge(vectorVlsuSplitLatency + vectorVlsuOperandStages),
+                        inst->vectorVlsuFrontGeneration),
+                     "Vector VLSU arrival without matching first reservation");
+            if (vectorVlsuOperandStages > Cycles(0)) ++stats.vectorOperandStageInsts;
+            DPRINTF(VectorFixedTiming, "stage=vlsu event=arrive sn=%llu "
+                    "ready=%llu generation=%llu\n", inst->seqNum,
+                    cpu->clockEdge(vectorVlsuSplitLatency + vectorVlsuOperandStages),
+                    inst->vectorVlsuFrontGeneration);
+            return;
+        }
+        ++stats.vectorVlsuReplayBypasses;
+    }
+    if (isSemanticVectorDivide(inst)) {
+        if (inst->isSquashed()) {
+            releaseVectorDivide(inst, false);
+            return;
+        }
+        // This is the native nominal FU-arrival point. IQ accounting and
+        // the scheduling pipeline have already been paid exactly once.
+        inst->clearCancel();
+        for (auto& resource : vectorDivideResources) {
+            if (!resource.find(inst->seqNum)) continue;
+            panic_if(!resource.arrive(inst->seqNum),
+                     "Duplicate vector divider arrival [sn:%llu]", inst->seqNum);
+            DPRINTF(Schedule, "[sn:%llu] shared vector divider input arrival\n",
+                    inst->seqNum);
+            pumpVectorDivides();
+            return;
+        }
+        panic("Vector divider arrival without reservation [sn:%llu]", inst->seqNum);
+    }
+    forwardToFU(inst);
+}
+
+void
+Scheduler::forwardToFU(const DynInstPtr& inst)
+{
 #if TRACING_ON
     inst->issueTick = curTick() - inst->fetchTick;
 #endif
@@ -2016,6 +2673,23 @@ Scheduler::addToFU(const DynInstPtr& inst)
 void
 Scheduler::tick()
 {
+    if (enableVectorRfSharing || enableVectorWbSharing)
+        vectorDatapath.begin(static_cast<uint64_t>(cpu->ticksToCycles(curTick())));
+    if (vectorVlsuFront) {
+        stats.vectorVlsuFrontCanceled += vectorVlsuFront->removeIf(
+            [](const auto &e) { return e.item->isSquashed() || e.item->canceled(); });
+        stats.vectorVlsuFrontOccupancy += vectorVlsuFront->occupancy(true) +
+                                          vectorVlsuFront->occupancy(false);
+    }
+    // IEW calls this before scheduleReadyInsts, so an already buffered input
+    // enters real FU on the edge after its predecessor's result handshake.
+    pumpVectorDivides();
+    for (const auto& resource : vectorDivideResources) {
+        if (resource.inputWaiting()) ++stats.vectorDivideInputWaitCycles;
+        if (resource.executionBusy()) ++stats.vectorDivideExecutionBusyCycles;
+    }
+    if (enableVectorFixedFuSharing) planFixedVectorFuGrants();
+    if (enableVectorRfSharing || enableVectorWbSharing) planVectorDatapath();
     // we need to update portBusy counter each cycle
     cpu->activateStage(CPU::IEWIdx);
     for (auto it : issueQues) {
@@ -2189,6 +2863,173 @@ Scheduler::getInstByDstReg(RegIndex flatIdx, ThreadID tid,
     return candidate;
 }
 
+// Shared first-admission VLSU front. Native replay has already paid split.
+bool
+Scheduler::isVectorVlsuInst(const DynInstPtr &inst) const
+{
+    if (!enableVectorVlsuFrontend || !inst || !inst->isMemRef()) return false;
+    const auto op = inst->opClass();
+    return (op >= enums::VectorUnitStrideLoad &&
+            op <= enums::VectorWholeRegisterLoad) ||
+           (op >= enums::VectorUnitStrideStore &&
+            op <= enums::VectorWholeRegisterStore);
+}
+
+bool
+Scheduler::vectorVlsuActualHead(const DynInstPtr &inst) const
+{
+    const bool load = inst->isLoad();
+    const auto tid = inst->threadNumber;
+    if (load ? lsq->lqEmpty(tid) : lsq->sqEmpty(tid)) return false;
+    const auto &head = lsq->getLSQHeadInst(tid, load);
+    return head && head->seqNum == inst->seqNum;
+}
+
+bool
+Scheduler::admitVectorVlsuFront(const DynInstPtr &inst)
+{
+    if (!isVectorVlsuInst(inst) || inst->vectorVlsuFrontStarted ||
+        vectorVlsuFront->contains(inst->seqNum)) return true;
+    const bool oldest = vectorVlsuActualHead(inst);
+    const auto *si = static_cast<const RiscvISA::RiscvStaticInst *>(
+        inst->staticInst.get());
+    const bool ordered = ((uint32_t(si->machInst) >> 26) & 3) == 3;
+    const unsigned free = cpu->getIEW()->vectorMergeFree(inst->isLoad());
+    // A canceled first issue can retain a merge credit. Count that existing
+    // owner once; it requires frontend preparation again, but no new credit.
+    const bool owns_merge = cpu->getIEW()->hasVectorMerge(inst->seqNum);
+    if (inst->isLoad() && !owns_merge &&
+        vectorVlsuLoadBlocked(free, vectorVlsuLoadLowWatermark, ordered, oldest)) {
+        ++stats.vectorVlsuWatermarkBlocked;
+        DPRINTF(VectorFixedTiming, "stage=vlsu event=block sn=%llu "
+                "reason=%s oldest=%u free=%u watermark=%u\n", inst->seqNum,
+                ordered ? "ordered" : "watermark", oldest, free,
+                vectorVlsuLoadLowWatermark);
+        return false;
+    }
+    if (!vectorVlsuFront->canReserve(inst->seqNum, inst->isLoad(),
+                                     curTick(), oldest)) {
+        ++stats.vectorVlsuFrontBlocked;
+        DPRINTF(VectorFixedTiming, "stage=vlsu event=block sn=%llu "
+                "reason=front oldest=%u load=%u used=%u\n", inst->seqNum,
+                oldest, inst->isLoad(), vectorVlsuFront->occupancy(inst->isLoad()));
+        return false;
+    }
+    return true;
+}
+
+void
+Scheduler::commitVectorVlsuFront(const DynInstPtr &inst)
+{
+    if (!isVectorVlsuInst(inst) || inst->vectorVlsuFrontStarted ||
+        vectorVlsuFront->contains(inst->seqNum)) return;
+    panic_if(!vectorVlsuFront->reserve(inst->seqNum, inst->threadNumber,
+                inst->isLoad(), inst, curTick(), vectorVlsuActualHead(inst)),
+             "Vector VLSU frontend grant changed before reservation");
+    inst->vectorVlsuFrontGeneration = vectorVlsuFront->generation(inst->seqNum);
+    inst->vectorVlsuFrontLane = vectorVlsuFront->lane(inst->seqNum);
+    ++stats.vectorVlsuFrontAdmissions;
+    DPRINTF(VectorFixedTiming, "stage=vlsu event=reserve sn=%llu pc=%#lx tid=%u "
+            "load=%u lane=%u generation=%llu used=%u oldest=%u merge_free=%u\n",
+            inst->seqNum, inst->pcState().instAddr(), inst->threadNumber,
+            inst->isLoad(), inst->vectorVlsuFrontLane, inst->vectorVlsuFrontGeneration,
+            vectorVlsuFront->occupancy(inst->isLoad()), vectorVlsuActualHead(inst),
+            cpu->getIEW()->vectorMergeFree(inst->isLoad()));
+}
+
+void
+Scheduler::cancelVectorVlsuFront(const DynInstPtr &inst)
+{
+    if (vectorVlsuFront && vectorVlsuFront->erase(inst->seqNum)) {
+        assert(!inst->vectorVlsuFrontStarted);
+        ++stats.vectorVlsuFrontCanceled;
+        DPRINTF(VectorFixedTiming, "stage=vlsu event=cancel sn=%llu\n", inst->seqNum);
+    }
+}
+
+void
+Scheduler::clearVectorVlsuFront(ThreadID tid, InstSeqNum boundary)
+{
+    if (enableVectorWbSharing) vectorDatapath.eraseIf(
+        [=](const auto &slot) { return slot.tid == tid && slot.owner > boundary; });
+    if (!vectorVlsuFront) return;
+    stats.vectorVlsuFrontCanceled += vectorVlsuFront->removeIf(
+        [=](const auto &e) { return e.tid == tid && e.sequence > boundary; });
+}
+
+void
+Scheduler::beginVectorVlsuNativeCycle()
+{
+    vectorVlsuNativeBudget->begin(curTick());
+}
+
+bool
+Scheduler::canTakeVectorVlsuNative(const DynInstPtr &inst, bool front) const
+{
+#if GEM5_ENABLE_MATRIX
+    // Matrix memory uses its dedicated MlsUnit, not scalar load/store S0.
+    if (inst->isMatrixInst()) return true;
+#endif
+    if (!inst->isLoad() && !inst->isStore()) return true;
+    const int pipe = inst->isLoad() ? inst->issueQue->getLoadPipeId() : 0;
+    panic_if(pipe < 0, "Shared VLSU needs a valid native load pipe ID");
+    const auto lane = front ? std::optional<unsigned>(inst->vectorVlsuFrontLane) :
+                              std::nullopt;
+    return vectorVlsuNativeBudget->canTake(inst->isLoad(), pipe, lane);
+}
+
+void
+Scheduler::takeVectorVlsuNative(const DynInstPtr &inst, bool front)
+{
+#if GEM5_ENABLE_MATRIX
+    // Matrix memory uses its dedicated MlsUnit, not scalar load/store S0.
+    if (inst->isMatrixInst()) return;
+#endif
+    if (!inst->isLoad() && !inst->isStore()) return;
+    const int pipe = inst->isLoad() ? inst->issueQue->getLoadPipeId() : 0;
+    const auto lane = front ? std::optional<unsigned>(inst->vectorVlsuFrontLane) :
+                              std::nullopt;
+    panic_if(pipe < 0 || !vectorVlsuNativeBudget->take(inst->isLoad(), pipe, lane),
+             "Shared VLSU native port overbooking [sn:%llu]", inst->seqNum);
+    if (front) {
+        inst->vectorVlsuFrontStarted = true;
+        ++stats.vectorVlsuNativeStarts;
+        DPRINTF(VectorFixedTiming, "stage=vlsu event=start sn=%llu pc=%#lx tid=%u "
+                "load=%u lane=%u generation=%llu\n", inst->seqNum,
+                inst->pcState().instAddr(), inst->threadNumber, inst->isLoad(),
+                inst->vectorVlsuFrontLane, inst->vectorVlsuFrontGeneration);
+    }
+}
+
+bool
+Scheduler::admitVectorUnitStrideLoad(const DynInstPtr& inst)
+{
+    if (enableVectorVlsuFrontend || vectorUnitStrideLoadIssueWidth == 0 ||
+        inst->opClass() != enums::VectorUnitStrideLoad ||
+        inst->vectorUnitStrideLoadAdmitted) {
+        return true;
+    }
+    if (vectorUnitStrideLoadAdmissionTick != curTick()) {
+        vectorUnitStrideLoadAdmissionTick = curTick();
+        vectorUnitStrideLoadAdmissions = 0;
+    }
+    if (vectorUnitStrideLoadAdmissions >= vectorUnitStrideLoadIssueWidth) {
+        ++stats.vectorUnitStrideLoadAdmissionBlocked;
+        DPRINTF(VectorFixedTiming,
+                "stage=load_admission event=block sn=%llu pc=%#lx\n",
+                inst->seqNum, inst->pcState().instAddr());
+        return false;
+    }
+    ++vectorUnitStrideLoadAdmissions;
+    inst->vectorUnitStrideLoadAdmitted = true;
+    ++stats.vectorUnitStrideLoadAdmissions;
+    DPRINTF(VectorFixedTiming,
+            "stage=load_admission event=admit sn=%llu pc=%#lx used=%u\n",
+            inst->seqNum, inst->pcState().instAddr(),
+            vectorUnitStrideLoadAdmissions);
+    return true;
+}
+
 void
 Scheduler::addProducer(const DynInstPtr& inst)
 {
@@ -2267,9 +3108,18 @@ Scheduler::insertNonSpec(const DynInstPtr& inst)
 void
 Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_queue)
 {
-    if (!opPipelined[inst->opClass()] || inst->numDestRegs() == 0 || inst->isLoad()) {
+    if (inst->staticInst->isScalarToVectorHelper() ||
+        isSemanticVectorDivide(inst) || !opPipelined[inst->opClass()] ||
+        inst->numDestRegs() == 0 || inst->isLoad()) {
         return;
     }
+
+    // Keep speculative consumers aligned with the delayed bypass result.
+    // This is independent of FU occupancy and preserves zero-delay timing.
+    const Cycles completion_delay =
+        inst->isVector() && !inst->isMemRef() &&
+        !inst->staticInst->isVectorConfig() ?
+            vectorArithCompletionDelay : Cycles(0);
 
     for (auto to : wakeMatrix[from_issue_queue->getId()]) {
         uint32_t oplat = getCorrectedOpLat(inst);
@@ -2284,9 +3134,22 @@ Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_que
             wakeDelay -= diff;
         }
 
-        DPRINTF(Schedule, "[sn:%llu] %s create wakeupEvent to %s, delay %d cycles\n", inst->seqNum,
-                from_issue_queue->getName(), to->getName(), wakeDelay);
-        if (wakeDelay == 0) {
+        const Cycles effective_wake_delay = Cycles(wakeDelay) + completion_delay;
+        DPRINTF(Schedule,
+                "[sn:%llu] %s create wakeupEvent to %s, delay %llu cycles\n",
+                inst->seqNum, from_issue_queue->getName(), to->getName(),
+                static_cast<uint64_t>(effective_wake_delay));
+#if GEM5_ENABLE_MATRIX
+        if (inst->isMatrixInst()) {
+            DPRINTF(Schedule,
+                    "Matrix spec wakeup route [sn:%llu] %s -> %s "
+                    "delay=%llu opClass=%s\n",
+                    inst->seqNum, from_issue_queue->getName(),
+                    to->getName(), static_cast<uint64_t>(effective_wake_delay),
+                    enums::OpClassStrings[inst->opClass()]);
+        }
+#endif
+        if (effective_wake_delay == Cycles(0)) {
             to->wakeUpDependents(inst, true);
             if (!(inst->isFloating() || inst->isVector())) {
                 for (int i = 0; i < inst->numDestRegs(); i++) {
@@ -2301,7 +3164,7 @@ Scheduler::specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_que
             auto wakeEvent = new SpecWakeupCompletion(inst, to, &specWakeEvents);
             // track these pending events
             specWakeEvents[inst->seqNum].insert(wakeEvent);
-            cpu->schedule(wakeEvent, cpu->clockEdge(Cycles(wakeDelay)) - 1);
+            cpu->schedule(wakeEvent, cpu->clockEdge(effective_wake_delay) - 1);
         }
     }
 }
@@ -2336,6 +3199,14 @@ void
 Scheduler::specWakeUpFromLoadPipe(const DynInstPtr& inst)
 {
     assert(inst->isLoad());
+    if (delayVectorUnitStrideLoadWakeup &&
+        inst->opClass() == enums::VectorUnitStrideLoad) {
+        // The native prediction precedes the modeled vector result phase.
+        // Wait for its existing WB wakeup instead of issuing consumers early
+        // and turning the intentional stage delay into load-cancel replays.
+        ++stats.vectorUnitStrideLoadEarlyWakeupsSuppressed;
+        return;
+    }
     auto from_issue_queue = inst->issueQue;
     for (auto to : wakeMatrix[from_issue_queue->getId()]) {
 
@@ -2356,11 +3227,59 @@ Scheduler::specWakeUpFromLoadPipe(const DynInstPtr& inst)
 DynInstPtr
 Scheduler::getInstToFU()
 {
+    if (enableVectorVlsuFrontend) beginVectorVlsuNativeCycle();
     while (!instsToFu.empty()) {
-        auto ret = std::move(instsToFu.back());
-        instsToFu.pop_back();
-        if (fpAttemptCurrent(ret.inst, ret.attempt))
-            return ret.inst;
+        const auto selected = takeLastEligibleVlsuCandidate(instsToFu,
+            [&](const FpPendingInst &pending) {
+                const auto &inst = pending.inst;
+                if (!fpAttemptCurrent(inst, pending.attempt)) return true;
+                if (!enableVectorVlsuFrontend || inst->isSquashed() ||
+                    canTakeVectorVlsuNative(inst, false)) return true;
+                ++stats.vectorVlsuNativeBlocked;
+                return false;
+            });
+        // Deferring memory must not hold a same-epoch fixed-FU grant or an
+        // unrelated native port behind it. The scan is bounded by ready work.
+        if (!selected) break;
+        const auto &ret = selected->inst;
+        if (!fpAttemptCurrent(ret, selected->attempt)) continue;
+        if (vectorFixedFuMask(fixedVectorTimingFU(ret))) {
+            if (ret->isSquashed() || ret->canceled()) {
+                releaseFixedVectorFu(ret);
+                continue;
+            }
+            if (!consumeFixedVectorFu(ret)) continue;
+        }
+        if (isSemanticVectorDivide(ret)) {
+            // A squash can occur after the beginning-of-tick promotion.
+            if (ret->isSquashed() || ret->canceled()) {
+                releaseVectorDivide(ret, false);
+                continue;
+            }
+            if (!takeVectorDivide(ret)) continue;
+        }
+        if (enableVectorVlsuFrontend && !ret->isSquashed())
+            takeVectorVlsuNative(ret, false);
+        return ret;
+    }
+    if (vectorVlsuFront) {
+        for (bool load : {true, false}) {
+            const auto ready = vectorVlsuFront->takeReady(load, curTick(),
+                [&](const DynInstPtr &inst) {
+                    if (inst->isSquashed() || inst->canceled()) return false;
+                    const bool available = canTakeVectorVlsuNative(inst, true);
+                    if (!available) ++stats.vectorVlsuNativeBlocked;
+                    return available;
+                });
+            if (!ready) continue;
+            const auto &inst = *ready;
+            takeVectorVlsuNative(inst, true);
+            // Preserve the common tracing/LLDP setup at actual native start.
+            forwardToFU(inst);
+            assert(instsToFu.back().inst == inst);
+            instsToFu.pop_back();
+            return inst;
+        }
     }
     return DynInstPtr(nullptr);
 }
@@ -2514,6 +3433,8 @@ Scheduler::loadCancel(const DynInstPtr& inst)
                                     // Mark canceled and propagate to its dependents.
                                     depInst->setCancel();
                                     depInst->clearSrcRegReady(srcIdx);
+                                    if (!depInst->vectorSourceForwardUntil.empty())
+                                        depInst->vectorSourceForwardUntil[srcIdx] = 0;
                                     if (!depInst->lldpInputs.empty()) {
                                         depInst->lldpInputs[srcIdx] = {};
                                         depInst->selectLldpChain();
@@ -2531,6 +3452,8 @@ Scheduler::loadCancel(const DynInstPtr& inst)
                             depInst->issueQue->cancel(depInst);
                             if (depInst->readySrcIdx(srcIdx))
                                 depInst->clearSrcRegReady(srcIdx);
+                            if (!depInst->vectorSourceForwardUntil.empty())
+                                depInst->vectorSourceForwardUntil[srcIdx] = 0;
                             if (!depInst->lldpInputs.empty()) {
                                 depInst->lldpInputs[srcIdx] = {};
                                 depInst->selectLldpChain();
@@ -2549,6 +3472,7 @@ Scheduler::loadCancel(const DynInstPtr& inst)
             for (int j = 0; j < size; j++) {
                 auto& inst = iq->inflightIssues[-i].insts[j];
                 if (inst && inst->canceled()) {
+                    releaseFixedVectorFu(inst);
                     inst = nullptr;
                 }
             }
@@ -2564,6 +3488,22 @@ Scheduler::writebackWakeup(const DynInstPtr& inst)
     DPRINTF(Schedule, "[sn:%llu] was writeback\n", inst->seqNum);
     inst->setWriteback();  // clear in issueQue
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtWriteVal);
+    if (inst->hasVlSummaryResult()) {
+        const int vl_dest_idx = inst->vlSummaryDestIdx();
+        if (vl_dest_idx >= 0 && vl_dest_idx < inst->numDestRegs()) {
+            cpu->setVlSummary(inst->renamedDestIdx(vl_dest_idx),
+                inst->vlResultNonZero(), inst->vlResultVlmax());
+            if (inst->opClass() == VectorConfigVfOp) {
+                ++stats.vectorKeepVlWritebacks;
+                DPRINTF(VectorFixedTiming,
+                        "stage=keep_vl event=wb sn=%llu pc=%#lx vl_p=%u "
+                        "nonzero=%u vlmax=%u\n", inst->seqNum,
+                        inst->pcState().instAddr(),
+                        inst->renamedDestIdx(vl_dest_idx)->flatIndex(),
+                        inst->vlResultNonZero(), inst->vlResultVlmax());
+            }
+        }
+    }
     for (int i = 0; i < inst->numDestRegs(); i++) {
         auto dst = inst->renamedDestIdx(i);
         if (dst->isFixedMapping()) {
@@ -2584,6 +3524,7 @@ Scheduler::writebackWakeup(const DynInstPtr& inst)
 void
 Scheduler::bypassWriteback(const DynInstPtr& inst)
 {
+    releaseVectorDivide(inst, true);
     if (!opPipelined[inst->opClass()] && inst->issueportid >= 0) {
         inst->issueQue->portBusy[inst->issueportid] = 0;
     }
@@ -2628,9 +3569,510 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
     }
 }
 
+RiscvISA::VectorTimingFU
+Scheduler::fixedVectorTimingFU(const DynInstPtr& inst) const
+{
+    using F = RiscvISA::VectorTimingFU;
+    if (!enableVectorFixedFuSharing || !inst->isVector()) return F::None;
+    switch (inst->opClass()) {
+      case VectorIntegerArithOp: case VectorFloatArithOp:
+      case VectorFloatMAOp: case VectorFloatConvertOp:
+      case VectorIntegerReduceOp: case VectorFloatReduceOp:
+      case VectorMiscOp: case VectorIntegerExtensionOp:
+      case VectorConfigVfOp:
+        break;
+      default: return F::None;
+    }
+    const auto* si = static_cast<const RiscvISA::RiscvStaticInst*>(
+        inst->staticInst.get());
+    const auto fu = RiscvISA::classifyVectorTiming(uint32_t(si->machInst));
+    panic_if(fu == F::None,
+             "Shared fixed vector FU has no semantic class for %s",
+             inst->staticInst->getName());
+    return vectorFixedFuMask(fu) ? fu : F::None;
+}
+
+void
+Scheduler::planFixedVectorFuGrants()
+{
+    std::array<VectorFixedFuAllocator::Request,
+               VectorFixedFuAllocator::MaxRequests> requests{};
+    unsigned count = 0;
+    for (auto* iq : issueQues) {
+        for (const auto& selected : iq->selectQ) {
+            const auto& inst = selected.second;
+            if (inst->canceled() || inst->isSquashed() || inst->arbFailed())
+                continue;
+            const auto fu = fixedVectorTimingFU(inst);
+            if (!vectorFixedFuMask(fu)) continue;
+            panic_if(iq->iqname.rfind("vecIQ", 0) != 0 ||
+                     count == requests.size(),
+                     "Shared fixed vector launch candidates exceed native bank");
+            requests[count++] = {inst->seqNum, fu, static_cast<unsigned>(inst->threadNumber)};
+        }
+    }
+    vectorFixedFuAllocator.plan(requests, count);
+    for (auto *iq : issueQues) {
+        for (const auto &selected : iq->selectQ) {
+            selected.second->vectorExecutionUnit =
+                vectorFixedFuAllocator.unit(selected.second->seqNum);
+        }
+    }
+}
+
+int
+Scheduler::vectorDatapathUnit(const DynInstPtr &inst) const
+{
+    if (!inst || !inst->isVector()) return -1;
+    if (inst->opClass() == enums::VectorI2V) return 5;
+    if (inst->opClass() == enums::VectorF2V) return 6;
+    if (inst->isMemRef()) {
+        if (inst->vectorVlsuFrontStarted) return 7 + inst->vectorVlsuFrontLane % 2;
+        return 7 + inst->issueQue->getId() % 2;
+    }
+    if (isSemanticVectorDivide(inst)) return 4;
+    if (inst->vectorExecutionUnit >= 0) return inst->vectorExecutionUnit;
+    if (!inst->issueQue) return -1;
+    const auto &name = inst->issueQue->getName();
+    if (name == "vecIQ0") return 0;
+    if (name == "vecIQ1") return 1;
+    if (name == "vecIQ2") return 2;
+    if (name == "vecIQ3") return 3;
+    return -1;
+}
+
+unsigned
+Scheduler::vectorReadMask(const DynInstPtr &inst)
+{
+    if (!inst || !inst->isVector()) return 0;
+    unsigned mask = 0;
+    const auto *si = dynamic_cast<const RiscvISA::RiscvStaticInst *>(
+        inst->staticInst.get());
+    if (!si) return 0;
+    if (enableVectorVlSharing) {
+        // VL is a renamed miscellaneous register, not a vector data reg.
+        // Duplicate logical VL operands still consume just one physical read.
+        for (int i = 0; i < inst->numSrcRegs(); ++i) {
+            if (si->srcRegIdx(i) != RiscvISA::VecRenamedVLReg ||
+                inst->renamedSrcIdx(i)->isFixedMapping()) continue;
+            const bool forwarded = i < inst->vectorSourceForwardUntil.size() &&
+                                   inst->vectorSourceForwardUntil[i] != 0;
+            const Tick until = forwarded ? inst->vectorSourceForwardUntil[i] : 0;
+            if (vectorNeedsRf(forwarded, curTick(), until)) {
+                mask |= VectorDatapath::VlRead;
+                ++stats.vectorVlReadSlots;
+                break;
+            }
+        }
+    }
+    if (si->isVectorConfig()) return mask;
+    int old = -1, vm = -1;
+    if (const auto *micro = dynamic_cast<const RiscvISA::VectorMicroInst *>(si)) {
+        old = micro->oldDstIdx;
+        vm = micro->vmsrcIdx;
+    } else if (const auto *single =
+                   dynamic_cast<const RiscvISA::VectorNonSplitInst *>(si)) {
+        old = single->oldDstIdx;
+        vm = single->vmsrcIdx;
+    }
+    for (int i = 0; i < inst->numSrcRegs(); ++i) {
+        const auto src = inst->renamedSrcIdx(i);
+        if (!src->isVecReg() || src->isFixedMapping()) continue;
+        const int slot = vectorReadSlot(uint32_t(si->machInst), i, old, vm,
+                                        inst->isMemRef(), inst->isStore());
+        if (slot < 0) continue;
+        // Multi-input reductions can carry a second architectural old-vd
+        // control edge in addition to three real arithmetic input slots.
+        // The retained tree's data inputs occupy slots0..2 only.
+        if (i >= 3 && i != old) continue;
+        const bool forwarded = i < inst->vectorSourceForwardUntil.size() &&
+                               inst->vectorSourceForwardUntil[i] != 0;
+        const Tick expires = forwarded ? inst->vectorSourceForwardUntil[i] : 0;
+        if (!vectorNeedsRf(forwarded, curTick(), expires)) {
+            ++stats.vectorRfForwardSources;
+            continue;
+        }
+        mask |= 1U << slot;
+        ++stats.vectorRfReadSlots;
+    }
+    return mask;
+}
+
+void
+Scheduler::planVectorDatapath()
+{
+    std::array<VectorDatapath::Request, VectorDatapath::MaxRequests> reqs{};
+    unsigned count = 0;
+    for (auto *iq : issueQues) {
+        for (const auto &selected : iq->selectQ) {
+            const auto &inst = selected.second;
+            if (inst->canceled() || inst->isSquashed() || inst->arbFailed()) continue;
+            const auto fu = fixedVectorTimingFU(inst);
+            if (vectorFixedFuMask(fu) &&
+                vectorFixedFuAllocator.unit(inst->seqNum) < 0) continue;
+            const int unit = vectorDatapathUnit(inst);
+            if (unit < 0) continue;
+            panic_if(count == reqs.size(),
+                     "Vector RF/WB selected requests exceed bounded plan");
+            bool vector_dst = false;
+            for (int i = 0; i < inst->numDestRegs(); ++i)
+                vector_dst |= inst->renamedDestIdx(i)->isVecReg();
+            // Memory and iterative completion are not known at IQ grant.
+            // They arbitrate the same source ports at the real WB endpoint.
+            int wb = vector_dst && !inst->isMemRef() &&
+                     !isSemanticVectorDivide(inst) ?
+                     VectorDatapath::writePort(unit) : -1;
+            uint64_t wb_tick = static_cast<uint64_t>(cpu->ticksToCycles(curTick()));
+            if (wb >= 0) {
+                const auto cycles = inst->issueQue->getIssueStages() +
+                                    getCorrectedOpLat(inst);
+                wb_tick += cycles;
+            }
+            reqs[count++] = {inst->seqNum, static_cast<unsigned>(inst->threadNumber),
+                             unit, enableVectorRfSharing ? vectorReadMask(inst) : 0,
+                             wb, wb_tick};
+        }
+    }
+    vectorDatapath.plan(reqs, count, enableVectorRfSharing,
+                        enableVectorWbSharing, enableVectorVlSharing);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &r = reqs[i];
+        DPRINTF(VectorFixedTiming,
+                "stage=vec_ports event=plan sn=%llu unit=%d reads=%u "
+                "wb=%d wb_cycle=%llu reason=%u\n", r.owner, r.unit,
+                r.reads, r.wb, r.tick, vectorDatapath.reason(r.owner));
+    }
+}
+
+bool
+Scheduler::admitVectorDatapath(const DynInstPtr &inst)
+{
+    if ((!enableVectorRfSharing && !enableVectorWbSharing) ||
+        vectorDatapathUnit(inst) < 0)
+        return true;
+    const auto reason = vectorDatapath.reason(inst->seqNum);
+    if (reason) {
+        if (reason & 1) ++stats.vectorRfBlocked;
+        if (vectorDatapath.readConflict(inst->seqNum) & VectorDatapath::VlRead)
+            ++stats.vectorVlReadBlocked;
+        if (reason & 2) ++stats.vectorWbIssueBlocked;
+        DPRINTF(Schedule, "[sn:%llu] vector datapath blocked reason=%u\n",
+                inst->seqNum, reason);
+        return false;
+    }
+    return true;
+}
+
+void
+Scheduler::commitVectorDatapath(const DynInstPtr &inst)
+{
+    if ((!enableVectorRfSharing && !enableVectorWbSharing) ||
+        vectorDatapathUnit(inst) < 0)
+        return;
+    panic_if(!vectorDatapath.commit(inst->seqNum),
+             "Vector RF/WB datapath commit conflict [sn:%llu]", inst->seqNum);
+    inst->vectorExecutionUnit = vectorDatapathUnit(inst);
+    DPRINTF(VectorFixedTiming,
+            "stage=vec_ports event=commit sn=%llu pc=%#lx unit=%d\n",
+            inst->seqNum, inst->pcState().instAddr(),
+            inst->vectorExecutionUnit);
+}
+
+void
+Scheduler::cancelVectorDatapath(const DynInstPtr &inst)
+{
+    if (!enableVectorWbSharing || !inst) return;
+    vectorDatapath.cancel(inst->seqNum);
+}
+
+bool
+Scheduler::admitVectorWriteback(const DynInstPtr &inst)
+{
+    if (!enableVectorWbSharing || !inst || !inst->isVector() ||
+        inst->isSquashed() || inst->getFault() != NoFault) {
+        if (inst && enableVectorWbSharing) vectorDatapath.cancel(inst->seqNum);
+        return true;
+    }
+    bool vector_dst = false;
+    for (int i = 0; i < inst->numDestRegs(); ++i)
+        vector_dst |= inst->renamedDestIdx(i)->isVecReg();
+    if (!vector_dst) return true;
+    const int port = VectorDatapath::writePort(vectorDatapathUnit(inst));
+    if (port < 0) return true;
+    const uint64_t cycle = static_cast<uint64_t>(cpu->ticksToCycles(curTick()));
+    const bool granted = vectorDatapath.takeWrite(
+        inst->seqNum, inst->threadNumber, port, cycle);
+    if (granted) ++stats.vectorWbGrants;
+    else ++stats.vectorWbResultBlocked;
+    DPRINTF(VectorFixedTiming, "stage=vec_wb event=%s sn=%llu pc=%#lx port=%d\n",
+            granted ? "grant" : "block", inst->seqNum,
+            inst->pcState().instAddr(), port);
+    return granted;
+}
+
+bool
+Scheduler::admitFixedVectorFu(const DynInstPtr& inst)
+{
+    const auto fu = fixedVectorTimingFU(inst);
+    if (!vectorFixedFuMask(fu)) return true;
+    if (vectorFixedFuAllocator.unit(inst->seqNum) >= 0) return true;
+    ++stats.vectorFixedFuBlocked[unsigned(fu)];
+    DPRINTF(Schedule, "[sn:%llu] shared fixed vector FU blocked type=%u\n",
+            inst->seqNum, unsigned(fu));
+    return false;
+}
+
+void
+Scheduler::commitFixedVectorFu(const DynInstPtr& inst)
+{
+    if (!vectorFixedFuMask(fixedVectorTimingFU(inst))) return;
+    panic_if(!vectorFixedFuAllocator.commit(inst->seqNum, curTick()),
+             "Invalid/duplicate/full fixed vector FU grant [sn:%llu]",
+             inst->seqNum);
+    ++stats.vectorFixedFuGrants;
+    if (inst->opClass() == VectorConfigVfOp) ++stats.vectorKeepVlGrants;
+    DPRINTF(Schedule, "[sn:%llu] shared fixed vector FU grant unit=%d "
+            "epoch=%llu\n", inst->seqNum,
+            vectorFixedFuAllocator.unit(inst->seqNum), curTick());
+}
+
+bool
+Scheduler::consumeFixedVectorFu(const DynInstPtr& inst)
+{
+    const int unit = vectorFixedFuAllocator.consume(inst->seqNum);
+    panic_if(unit < 0, "Missing shared fixed vector FU grant [sn:%llu]",
+             inst->seqNum);
+    panic_if(vectorFixedFuStarted[unit] &&
+             vectorFixedFuLastStart[unit] == curTick(),
+             "Two fixed vector starts on VFEX%d at tick %llu", unit, curTick());
+    vectorFixedFuStarted[unit] = true;
+    vectorFixedFuLastStart[unit] = curTick();
+    ++stats.vectorFixedFuStarts[unit];
+    DPRINTF(Schedule, "[sn:%llu] shared fixed vector FU start unit=%d "
+            "tick=%llu\n", inst->seqNum, unit, curTick());
+    return true;
+}
+
+void
+Scheduler::releaseFixedVectorFu(const DynInstPtr& inst)
+{
+    if (!enableVectorFixedFuSharing ||
+        !vectorFixedFuAllocator.cancel(inst->seqNum)) return;
+    if (inst->isSquashed()) ++stats.vectorFixedFuSquashedGrants;
+    else ++stats.vectorFixedFuCanceledGrants;
+    DPRINTF(Schedule, "[sn:%llu] shared fixed vector FU release "
+            "squashed=%d\n", inst->seqNum, inst->isSquashed());
+}
+
+RiscvISA::VectorTimingFU
+Scheduler::vectorTimingFU(const DynInstPtr& inst) const
+{
+    using F = RiscvISA::VectorTimingFU;
+    if (!enableVectorSemanticTiming || !inst->isVector()) return F::None;
+    switch (inst->opClass()) {
+      case VectorIntegerArithOp: case VectorFloatArithOp:
+      case VectorFloatMAOp: case VectorFloatConvertOp:
+      case VectorIntegerReduceOp: case VectorFloatReduceOp:
+      case VectorMiscOp: case VectorIntegerExtensionOp:
+        break;
+      default: return F::None; // scalar, Matrix, memory/config and i2v/f2v
+    }
+    const auto* si = static_cast<const RiscvISA::RiscvStaticInst*>(
+        inst->staticInst.get());
+    const auto fu = RiscvISA::classifyVectorTiming(uint32_t(si->machInst));
+    panic_if(fu == F::None,
+             "Semantic vector timing has no target FU for %s (encoding %#x)",
+             inst->staticInst->getName(), uint32_t(si->machInst));
+    return fu;
+}
+
+bool
+Scheduler::isSemanticVectorDivide(const DynInstPtr& inst) const
+{
+    return RiscvISA::vectorTimingVariable(vectorTimingFU(inst));
+}
+
+bool
+Scheduler::vectorTimingOperandsReady(const DynInstPtr& inst) const
+{
+    // Speculative wakeup is insufficient for data-dependent classification.
+    // Test only the sources the timing model actually reads. Mask, VL and
+    // old-vd do not affect the divider's all-physical-lane completion time.
+    const auto fu = vectorTimingFU(inst);
+    const bool unary = fu == RiscvISA::VectorTimingFU::FpSqrt;
+    const unsigned count = unary ? 1 : 2;
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned index = unary ?
+            RiscvISA::vectorTimingDividendSource(fu) : i;
+        const auto src = inst->renamedSrcIdx(index);
+        if (!src->isFixedMapping() && !bypassScoreboard[src->flatIndex()])
+            return false;
+    }
+    return true;
+}
+
+uint32_t
+Scheduler::vectorDivideResultCycles(const DynInstPtr& inst)
+{
+    using namespace RiscvISA;
+    const auto* si = static_cast<const RiscvStaticInst*>(inst->staticInst.get());
+    const unsigned sew = 8U << unsigned(si->machInst.vtype8.vsew);
+    const auto fu = vectorTimingFU(inst);
+    if (fu == VectorTimingFU::FpDiv) return vectorFloatDivideResultCycles(sew);
+    if (fu == VectorTimingFU::FpSqrt && sew != 64)
+        return vectorSqrtLaneCycles(0, sew);
+    // Until producer values reach bypass, use a bounded conservative value;
+    // admission below waits, so stale data never controls actual completion.
+    if (!vectorTimingOperandsReady(inst))
+        return fu == VectorTimingFU::FpSqrt ? 15 : 23;
+    RiscvISA::VecRegContainer dividend;
+    inst->getRegOperand(inst->staticInst.get(),
+                       vectorTimingDividendSource(fu), &dividend);
+    std::array<uint64_t, 2> a = {
+        dividend.as<uint64_t>()[0], dividend.as<uint64_t>()[1]};
+    if (fu == VectorTimingFU::FpSqrt) {
+        if (sew != 64) return vectorSqrtLaneCycles(0, sew);
+        return std::max(vectorSqrtLaneCycles(a[0], sew),
+                        vectorSqrtLaneCycles(a[1], sew));
+    }
+    std::array<uint64_t, 2> b;
+    const unsigned f3 = (uint32_t(si->machInst) >> 12) & 7;
+    if (f3 == 6) { // OPMVX scalar or the prepared i2v scalar source
+        const uint64_t scalar = inst->getRegOperand(inst->staticInst.get(), 0) &
+                                vectorTimingMask(sew);
+        uint64_t broadcast = scalar;
+        for (unsigned shift = sew; shift < 64; shift += sew)
+            broadcast |= scalar << shift;
+        b = {broadcast, broadcast};
+    } else {
+        RiscvISA::VecRegContainer divisor;
+        inst->getRegOperand(inst->staticInst.get(), 0, &divisor);
+        b = {divisor.as<uint64_t>()[0], divisor.as<uint64_t>()[1]};
+    }
+    const bool is_signed = (uint32_t(si->machInst) >> 26) & 1;
+    return vectorIntegerDivideResultCycles(a, b, sew, is_signed);
+}
+
+bool
+Scheduler::admitVectorTiming(const DynInstPtr& inst)
+{
+    const auto fu = vectorTimingFU(inst);
+    if (fu == RiscvISA::VectorTimingFU::None) return true;
+    const bool divide = RiscvISA::vectorTimingVariable(fu);
+    if (divide) {
+        // FP divide and 16/32b sqrt are operand independent in vector mode.
+        const auto* si = static_cast<const RiscvISA::RiscvStaticInst*>(
+            inst->staticInst.get());
+        const bool needs_values = fu == RiscvISA::VectorTimingFU::IntDiv ||
+            (fu == RiscvISA::VectorTimingFU::FpSqrt &&
+             si->machInst.vtype8.vsew == 3);
+        if (needs_values && !vectorTimingOperandsReady(inst)) {
+            ++stats.vectorDivideOperandBlocked;
+            return false;
+        }
+        for (auto& resource : vectorDivideResources)
+            if (resource.find(inst->seqNum)) return true;
+        auto* resource = selectVectorDivideResource(
+            vectorDivideResources, inst->seqNum);
+        if (!resource || !resource->reserve(
+                inst->seqNum, inst->threadNumber, inst)) {
+            ++stats.vectorDivideBusyBlocked;
+            return false;
+        }
+        ++stats.vectorDivideAdmissions;
+    }
+    const auto result_cycles = getOpLatency(inst) - 1;
+    ++stats.vectorSemanticTimingInsts;
+    stats.vectorSemanticTimingResultCycles += result_cycles;
+    DPRINTF(Schedule, "[sn:%llu] semantic vector admission FU=%u "
+            "resultCycles=%u divider=%d\n", inst->seqNum, unsigned(fu),
+            result_cycles, divide);
+    return true;
+}
+
+void
+Scheduler::pumpVectorDivides()
+{
+    for (auto& resource : vectorDivideResources) {
+        const auto removed = pruneVectorDivideResource(resource,
+            [](const auto& slot) {
+                return slot.payload && slot.payload->isSquashed();
+            },
+            [](const auto& slot) {
+                return !slot.payload || slot.payload->canceled();
+            });
+        stats.vectorDivideSquashedReservations += removed.squashed;
+        stats.vectorDivideCanceledReservations += removed.canceled;
+        resource.advance(curTick());
+        if (!resource.runnable()) continue;
+        auto inst = resource.front()->payload;
+        const bool started = resource.start(inst->seqNum);
+        assert(started);
+        forwardToFU(inst);
+        DPRINTF(Schedule, "[sn:%llu] shared vector divider forwarding to FU\n",
+                inst->seqNum);
+    }
+}
+
+bool
+Scheduler::takeVectorDivide(const DynInstPtr& inst)
+{
+    for (auto& resource : vectorDivideResources) {
+        if (!resource.take(inst->seqNum)) continue;
+        ++stats.vectorDivideStarts;
+        // Tick's occupancy sample precedes real FU consumption. Account for
+        // the start edge here; subsequent occupied edges are sampled in tick.
+        ++stats.vectorDivideExecutionBusyCycles;
+        return true;
+    }
+    return false;
+}
+
+bool
+Scheduler::hasVectorDivideWork() const
+{
+    for (const auto& resource : vectorDivideResources)
+        if (!resource.empty()) return true;
+    return false;
+}
+
+void
+Scheduler::releaseVectorDivide(const DynInstPtr& inst, bool result)
+{
+    if (!isSemanticVectorDivide(inst)) return;
+    for (auto& resource : vectorDivideResources) {
+        if (!resource.find(inst->seqNum)) continue;
+        const Tick release = result ? cpu->clockEdge(Cycles(1)) : curTick();
+        const bool changed = result ? resource.finish(inst->seqNum, release) :
+                                      resource.cancel(inst->seqNum);
+        if (!result && changed) {
+            if (inst->isSquashed()) ++stats.vectorDivideSquashedReservations;
+            else ++stats.vectorDivideCanceledReservations;
+        }
+        DPRINTF(Schedule, "[sn:%llu] shared vector divider release "
+                "result=%d changed=%d available=%llu\n", inst->seqNum,
+                result, changed, release);
+        return;
+    }
+}
+
 uint32_t
 Scheduler::getOpLatency(const DynInstPtr& inst)
 {
+    const auto vector_fu = vectorTimingFU(inst);
+    if (vector_fu != RiscvISA::VectorTimingFU::None) {
+        const auto* si = static_cast<const RiscvISA::RiscvStaticInst*>(
+            inst->staticInst.get());
+        const uint32_t op_lat = RiscvISA::vectorTimingVariable(vector_fu) ?
+            vectorDivideResultCycles(inst) + 1 :
+            RiscvISA::selectVectorTimingOpLatency(
+                enableVectorSemanticTiming, true, uint32_t(si->machInst),
+                opExecTimeTable[inst->opClass()]);
+        DPRINTF(Schedule, "[sn:%llu] semantic vector FU=%u resultCycles=%u "
+                "opLat=%u\n", inst->seqNum, unsigned(vector_fu), op_lat - 1,
+                op_lat);
+        return op_lat;
+    }
     if (inst->opClass() == FloatDivOp) [[unlikely]] {
         const auto* format = fdivFormat(inst->staticInst->operWid());
         if (format) {
@@ -2684,6 +4126,9 @@ Scheduler::getCorrectedOpLat(const DynInstPtr& inst)
 bool
 Scheduler::hasReadyInsts()
 {
+    if (vectorVlsuFront && !vectorVlsuFront->empty()) return true;
+    if (vectorFixedFuAllocator.outstanding()) return true;
+    if (hasVectorDivideWork()) return true;
     for (auto it : issueQues) {
         if (!it->idle()) {
             return true;
@@ -2695,6 +4140,9 @@ Scheduler::hasReadyInsts()
 bool
 Scheduler::isDrained()
 {
+    if (vectorVlsuFront && !vectorVlsuFront->empty()) return false;
+    if (vectorFixedFuAllocator.outstanding()) return false;
+    if (hasVectorDivideWork()) return false;
     for (auto it : issueQues) {
         if (!it->instList.empty()) {
             return false;
@@ -2725,6 +4173,21 @@ Scheduler::doCommit(const InstSeqNum seqNum, ThreadID tid)
 void
 Scheduler::doSquash(SquashInfo squashInfo)
 {
+    clearVectorVlsuFront(squashInfo.squashTid, squashInfo.squashSn);
+    if (enableVectorFixedFuSharing) {
+        stats.vectorFixedFuSquashedGrants +=
+            vectorFixedFuAllocator.eraseIf([&](const auto& grant) {
+                return grant.owner > squashInfo.squashSn &&
+                       grant.tid == squashInfo.squashTid;
+            });
+    }
+    for (auto& resource : vectorDivideResources) {
+        stats.vectorDivideSquashedReservations +=
+            resource.eraseIf([&](const auto& slot) {
+                return slot.owner > squashInfo.squashSn &&
+                       slot.tid == squashInfo.squashTid;
+            });
+    }
     DPRINTF(Schedule, "doSquash until seqNum %lu\n", squashInfo.squashSn);
     for (auto it : issueQues) {
         it->doSquash(squashInfo);

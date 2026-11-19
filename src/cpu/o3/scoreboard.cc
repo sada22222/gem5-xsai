@@ -38,6 +38,9 @@ namespace o3
 Scoreboard::Scoreboard(const std::string &_my_name,
         unsigned _numPhysicalRegs) :
     _name(_my_name), regScoreBoard(_numPhysicalRegs, true),
+    vlSummaryKnown(_numPhysicalRegs, false),
+    vlSummaryNonZero(_numPhysicalRegs, false),
+    vlSummaryIsVlmax(_numPhysicalRegs, false),
     numPhysRegs(_numPhysicalRegs)
 {}
 

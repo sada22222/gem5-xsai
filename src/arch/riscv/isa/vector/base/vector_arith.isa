@@ -48,8 +48,8 @@ let {{
         return '''
         VM_REQUIRED();
         '''
-    def copyOldVd(vd_idx):
-        return ''
+    def copyOldVd(vd_idx, allow_ignore = False):
+        return 'COPY_OLD_VD_OR_AGNOSTIC();' if allow_ignore else 'COPY_OLD_VD();'
     def loopWrapper(code, micro_inst = True):
         if micro_inst:
             upper_bound = "elem_num_per_vreg"
@@ -263,6 +263,8 @@ def format VectorIntFormat(code, category, *flags) {{
     iop = InstObjParams(name, Name, macroop_class_name, {'code': code},
                         flags)
     inst_name, inst_suffix = name.split("_", maxsplit=1)
+    allow_ignore_old_vd = inst_name != "vid"
+    depend_old_vd = inst_name in ["vmadd", "vnmsub", "vmacc", "vnmsac"]
     v0_required = inst_name not in ["vmv"]
     mask_cond = v0_required and (inst_suffix not in ['vvm', 'vxm', 'vim'])
     need_elem_idx = mask_cond or code.find("ei") != -1
@@ -299,6 +301,10 @@ def format VectorIntFormat(code, category, *flags) {{
     if v0_required:
         set_src_reg_idx += setSrcVm()
 
+    set_src_reg_idx += "allowOldVdElim = %s; dependOldVd = %s;" % (
+        "true" if allow_ignore_old_vd else "false",
+        "true" if depend_old_vd else "false")
+
     # code
     code = regularAgnosticWrapper(code, mask_cond)
     code = eiDeclarePrefix(code)
@@ -315,7 +321,7 @@ def format VectorIntFormat(code, category, *flags) {{
          'set_dest_reg_idx': set_dest_reg_idx,
          'set_src_reg_idx': set_src_reg_idx,
          'vm_decl_rd': vm_decl_rd,
-         'copy_old_vd': copyOldVd(old_vd_idx)},
+         'copy_old_vd': copyOldVd(old_vd_idx, allow_ignore_old_vd)},
         flags)
 
     # Because of the use of templates, we had to put all parts in header to
@@ -675,6 +681,9 @@ def format VectorFloatFormat(code, category, *flags) {{
     iop = InstObjParams(name, Name, 'VectorArithMacroInst', {'code': code},
                         flags)
     inst_name, inst_suffix = name.split("_", maxsplit=1)
+    depend_old_vd = inst_name in [
+        "vfmadd", "vfnmadd", "vfmsub", "vfnmsub",
+        "vfmacc", "vfnmacc", "vfmsac", "vfnmsac"]
     v0_required = inst_name not in ["vfmv"]
     mask_cond = v0_required and (inst_suffix not in ['vvm', 'vfm'])
     need_elem_idx = mask_cond or code.find("ei") != -1
@@ -695,11 +704,14 @@ def format VectorFloatFormat(code, category, *flags) {{
     set_src_reg_idx = ""
     set_src_reg_idx += setSrcWrapper(src1_reg_id)
     set_src_reg_idx += setSrcWrapper(src2_reg_id)
-    set_src_reg_idx += setSrcWrapper(src3_reg_id)
+    if depend_old_vd:
+        set_src_reg_idx += setSrcWrapper(src3_reg_id)
     set_src_reg_idx += setOldDestWrapper(dest_reg_id)
     set_src_reg_idx += setSrcVL()
     if v0_required:
         set_src_reg_idx += setSrcVm()
+    set_src_reg_idx += "allowOldVdElim = true; dependOldVd = %s;" % (
+        "true" if depend_old_vd else "false")
     # code
     code = regularAgnosticWrapper(code, mask_cond)
     code = eiDeclarePrefix(code)
@@ -717,7 +729,7 @@ def format VectorFloatFormat(code, category, *flags) {{
          'set_dest_reg_idx': set_dest_reg_idx,
          'set_src_reg_idx': set_src_reg_idx,
          'vm_decl_rd': vm_decl_rd,
-         'copy_old_vd': copyOldVd(2)},
+         'copy_old_vd': copyOldVd(0, True)},
         flags)
 
     # Because of the use of templates, we had to put all parts in header to
@@ -908,7 +920,7 @@ def format VectorFloatWideningCvtFormat(code, category, *flags) {{
         VectorFloatCvtMacroDeclare.subst(iop) + \
         VectorIntWideningMacroConstructor.subst(iop)
 
-    decode_block = VectorFloatWideningDecodeBlock.subst(iop)
+    decode_block = VectorFloatWideningCvtDecodeBlock.subst(iop)
 }};
 
 def format VectorFloatNarrowingCvtFormat(code, category, *flags) {{
@@ -1288,6 +1300,16 @@ def format VectorReduceFloatFormat(code, category, *flags) {{
     unordered_reduction = (
         "true" if name == "vfredusum_vs" else "false"
     )
+    tree_reduction = "true" if name in (
+        "vfredusum_vs", "vfredmin_vs", "vfredmax_vs") else "false"
+    operation = {"vfredmin_vs": "fmin", "vfredmax_vs": "fmax"}.get(name, "fadd")
+    tree_combine = operation + "<et>(ftype<et>(lhs), ftype<et>(rhs)).v"
+    tree_identity = "(frm == softfloat_round_min ? vu(0) : (vu(1) << (sizeof(vu)*8-1)))"
+    if name in ("vfredmin_vs", "vfredmax_vs"):
+        # A quiet NaN is neutral for min/max even when all active data
+        # are NaNs; +/-infinity would incorrectly suppress that result.
+        tree_identity = "vu(sizeof(vu) == 2 ? 0x7e00ULL : sizeof(vu) == 4 ? 0x7fc00000ULL : 0x7ff8000000000000ULL)"
+
 
     iop = InstObjParams(
         name,
@@ -1296,6 +1318,9 @@ def format VectorReduceFloatFormat(code, category, *flags) {{
         {
             'code': code,
             'unordered_reduction': unordered_reduction,
+            'tree_reduction': tree_reduction,
+            'tree_identity': tree_identity,
+            'tree_combine': tree_combine,
         },
         flags)
 
@@ -1354,6 +1379,7 @@ def format VectorReduceFloatFormat(code, category, *flags) {{
         VectorReduceFloatFinalMicroDeclare.subst(iop) + \
         VectorReduceFloatFinalMicroConstructor.subst(iop) + \
         VectorReduceFloatFinalMicroExecute.subst(iop) + \
+        VectorReduceFloatTreeMicro.subst(iop) + \
         VectorReduceMacroDeclare.subst(iop) + \
         VectorReduceFloatMacroConstructor.subst(iop)
     decode_block = VectorFloatDecodeBlock.subst(iop)

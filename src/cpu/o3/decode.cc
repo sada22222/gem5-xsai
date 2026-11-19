@@ -44,6 +44,7 @@
 
 #include "arch/generic/pcstate.hh"
 #include "arch/riscv/insts/fusion.hh"
+#include "arch/riscv/insts/vector.hh"
 #include "base/trace.hh"
 #include "config/the_isa.hh"
 #include "cpu/inst_seq.hh"
@@ -221,6 +222,10 @@ Decode::DecodeStats::DecodeStats(CPU *cpu, const BaseO3CPUParams &params,
                "predicted as a control"),
       ADD_STAT(decodedInsts, statistics::units::Count::get(),
                "Number of instructions handled by decode"),
+      ADD_STAT(vlenbReadsOverlapped, statistics::units::Count::get(),
+               "Decoded pure vlenb reads using normal integer execution"),
+      ADD_STAT(vlenbReadsSerialized, statistics::units::Count::get(),
+               "Decoded pure vlenb reads retaining CSR serialization"),
       ADD_STAT(threadsDecodedPerCycle, statistics::units::Count::get(),
                "Distinct SMT threads decoded in one cycle"),
       ADD_STAT(instsDecodedPerCycle, statistics::units::Count::get(),
@@ -1269,6 +1274,20 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
 
         ++toRenameIndex;
         ++stats.decodedInsts;
+        const auto *riscv_inst =
+            dynamic_cast<const RiscvISA::RiscvStaticInst *>(
+                inst->staticInst.get());
+        if (riscv_inst &&
+            RiscvISA::isReadOnlyVlenbAccess(riscv_inst->machInst.instBits)) {
+            if (riscv_inst->machInst.vlenbReadOverlap)
+                ++stats.vlenbReadsOverlapped;
+            else
+                ++stats.vlenbReadsSerialized;
+            DPRINTF(Decode, "[tid:%i] [sn:%llu] Read-only vlenb "
+                    "overlap=%d opClass=%s.\n", tid, inst->seqNum,
+                    bool(riscv_inst->machInst.vlenbReadOverlap),
+                    enums::OpClassStrings[inst->opClass()]);
+        }
         --insts_available;
         cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtDecode);
 #if TRACING_ON
@@ -1316,6 +1335,12 @@ StallReason
 Decode::processInstControl(const DynInstPtr &inst, ThreadID tid)
 {
     if (inst->staticInst->isVectorConfig()) {
+        const auto *vset = static_cast<const RiscvISA::VConfOp *>(
+            inst->staticInst.get());
+        if (cpu->enableVectorConfigOverlap && vset->canOverlap()) {
+            inst->setVectorConfigOverlap();
+            return StallReason::NoStall;
+        }
         inst->setSerializeBefore();
         inst->setSerializeAfter();
         DPRINTF(Decode,

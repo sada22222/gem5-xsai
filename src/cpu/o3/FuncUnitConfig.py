@@ -48,7 +48,8 @@ class IntMisc(FUDesc):
                OpDesc(opClass='VectorConfig') ]
 
 class IntCvt(FUDesc):
-    opList = [ OpDesc(opClass='Int2Fp', opLat=4) ]
+    opList = [ OpDesc(opClass='Int2Fp', opLat=4),
+               OpDesc(opClass='VectorI2V', opLat=1) ]
 
 class IntALU(FUDesc):
     opList = [ OpDesc(opClass='IntAlu') ]
@@ -100,7 +101,8 @@ class FP_ALU(FUDesc):
 class FP_MISC(FUDesc):
     opList = [ OpDesc(opClass='FloatCvt', opLat=4),
                OpDesc(opClass='FloatCmp', opLat=4),
-               OpDesc(opClass='FloatMv', opLat=4)]
+               OpDesc(opClass='FloatMv', opLat=4),
+               OpDesc(opClass='VectorF2V', opLat=1)]
 
 class FP_MAC(FUDesc):
     opList = [ OpDesc(opClass='FloatMultAcc', opLat=4)]
@@ -126,7 +128,8 @@ class VecMOVE(FUDesc):
     opList = [ OpDesc(opClass='VectorMisc')]
 
 class VecFCVT(FUDesc):
-    opList = [ OpDesc(opClass='VectorFloatConvert')]
+    opList = [ OpDesc(opClass='VectorFloatConvert'),
+               OpDesc(opClass='VectorConfigVf', opLat=1)]
 
 class VecFMAC(FUDesc):
     opList = [ OpDesc(opClass='VectorFloatArith'),
@@ -192,3 +195,16 @@ class RdWrPort(FUDesc):
 class IprPort(FUDesc):
     opList = [ OpDesc(opClass='IprAccess', opLat = 3, pipelined = False) ]
     count = 1
+
+
+class XsaiVectorALU(FUDesc):
+    # GEM5 opLat includes the issue cycle; RTL FU-to-bypass is one cycle.
+    opList = [OpDesc(opClass='VectorFloatArith', opLat=2),
+              OpDesc(opClass='VectorFloatReduce', opLat=2)]
+
+class XsaiVectorMA(FUDesc):
+    opList = [OpDesc(opClass='VectorFloatMA', opLat=4)]
+
+class XsaiVectorConvert(FUDesc):
+    opList = [OpDesc(opClass='VectorFloatConvert', opLat=3),
+              OpDesc(opClass='VectorMisc')]

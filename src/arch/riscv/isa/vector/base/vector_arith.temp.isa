@@ -6,10 +6,19 @@ output header {{
 #define COPY_OLD_VD() \
     [[maybe_unused]] RiscvISA::vreg_t old_vd; \
     [[maybe_unused]] decltype(Vd) old_Vd = nullptr; \
-    assert(oldDstIdx > 0); \
+    assert(oldDstIdx >= 0); \
     xc->getRegOperand(this, oldDstIdx, &old_vd); \
     old_Vd = old_vd.as<std::remove_reference_t<decltype(Vd[0])> >(); \
     memcpy(Vd, old_Vd, VLENB);
+
+#define COPY_OLD_VD_OR_AGNOSTIC() \
+    if (xc->isVectorOldVdEliminated()) { \
+        panic_if(!this->canIgnoreOldVd(rVl, xc->vectorVstartIsZero()), \
+                 "old_vd elimination disagrees with execution"); \
+        memset(Vd, 0xff, VLENB); \
+    } else { \
+        COPY_OLD_VD(); \
+    }
 
 #define SET_OLDDST_SRC() \
     oldDstIdx = _numSrcRegs; \
@@ -146,7 +155,7 @@ Fault
     %(op_decl)s;
     %(op_rd)s;
     %(vm_decl_rd)s;
-    COPY_OLD_VD();
+    %(copy_old_vd)s
     %(code)s;
     %(op_wb)s;
 
@@ -588,7 +597,7 @@ Fault
     %(op_decl)s;
     %(op_rd)s;
     %(vm_decl_rd)s;
-    COPY_OLD_VD();
+    %(copy_old_vd)s
     %(code)s;
     %(op_wb)s;
 
@@ -732,6 +741,18 @@ def template VectorFloatWideningDecodeBlock {{
 switch(machInst.vtype8.vsew) {
 case 0b010: return new %(class_name)s<float32_t>(machInst);
 default: GEM5_UNREACHABLE;
+}
+
+}};
+
+// Widening conversions also accept 16-bit integer/FP inputs. Keep this
+// separate from widening arithmetic, whose supported element types differ.
+def template VectorFloatWideningCvtDecodeBlock {{
+
+switch(machInst.vtype8.vsew) {
+case 0b001: return new %(class_name)s<float16_t>(machInst);
+case 0b010: return new %(class_name)s<float32_t>(machInst);
+default: return new Unknown(machInst);
 }
 
 }};
@@ -1462,12 +1483,148 @@ template<typename ElemType>
 }};
 
 
+def template VectorReduceFloatTreeMicro {{
+
+template<typename ElemType>
+class %(class_name)sTreeMicro : public VectorArithMicroInst
+{
+  private:
+    RegId srcRegIdxArr[8];
+    RegId destRegIdxArr[1];
+    const ReductionStage stage;
+
+  public:
+    %(class_name)sTreeMicro(ExtMachInst mi, uint8_t index,
+                           const ReductionStage &s)
+        : VectorArithMicroInst(
+              s.kind == ReductionStage::Pair ? "%(mnemonic)s_pair" :
+              s.kind == ReductionStage::Fold ? "%(mnemonic)s_fold" :
+                                               "%(mnemonic)s_seed",
+              mi, %(op_class)s, index), stage(s)
+    {
+        setRegIdxArrays(
+            reinterpret_cast<RegIdArrayPtr>(
+                &std::remove_pointer_t<decltype(this)>::srcRegIdxArr),
+            reinterpret_cast<RegIdArrayPtr>(
+                &std::remove_pointer_t<decltype(this)>::destRegIdxArr));
+        _numSrcRegs = _numDestRegs = 0;
+        setDestRegIdx(_numDestRegs++, RegId(VecRegClass,
+            s.kind == ReductionStage::Final ? unsigned(mi.vd) :
+                                             VecTempReg0 + s.dest));
+        _numTypedDestRegs[VecRegClass]++;
+        for (auto source : {s.lhs, s.rhs}) {
+            setSrcRegIdx(_numSrcRegs++, RegId(VecRegClass,
+                source.temporary ? VecTempReg0 + source.index :
+                                   unsigned(mi.vs2) + source.index));
+        }
+        if (s.kind == ReductionStage::Final) {
+            setSrcRegIdx(_numSrcRegs++, RegId(VecRegClass, mi.vs1));
+            SET_OLDDST_SRC();
+        } else if (mi.vectorReductionOldVdControl) {
+            // The target RTL carries old vd as a control source on its
+            // intermediate stages. This edge is not a preservation value.
+            oldDstIdx = _numSrcRegs;
+            setSrcRegIdx(_numSrcRegs++, RegId(VecRegClass, mi.vd));
+            dependOldVd = true;
+        }
+        SET_VL_SRC();
+        SET_VM_SRC();
+    }
+
+    Fault execute(ExecContext *xc, Trace::InstRecord *traceData) const override
+    {
+        using et = ElemType;
+        using vu = decltype(et::v);
+        if (machInst.vill)
+            return std::make_shared<IllegalInstFault>("VILL is set", machInst);
+        const uint_fast8_t frm = xc->readMiscReg(MISCREG_FRM);
+        if (%(unordered_reduction)s && frm > 4)
+            return std::make_shared<IllegalInstFault>("RM fault", machInst);
+        softfloat_roundingMode = frm;
+        softfloat_exceptionFlags = 0;
+        feclearexcept(FE_ALL_EXCEPT);
+        const uint64_t vl = xc->getRegOperand(this, vlsrcIdx);
+        const unsigned elements = VLEN / sew;
+        const vu identity = %(tree_identity)s;
+        RiscvISAInst::VecRegContainer left, right, mask, result;
+        xc->getRegOperand(this, 0, &left);
+        xc->getRegOperand(this, 1, &right);
+        if (!vm) xc->getRegOperand(this, vmsrcIdx, &mask);
+        auto maskData = mask.as<uint8_t>();
+        auto active = [&](unsigned ei) {
+            return ei < vl && (vm || elem_mask(maskData, ei));
+        };
+        auto lane = [&](const RiscvISAInst::VecRegContainer &v,
+                        ReductionSource source, unsigned i) -> vu {
+            return source.temporary || active(source.index * elements + i) ?
+                v.as<vu>()[i] : identity;
+        };
+        auto dst = result.as<vu>();
+        for (unsigned i = 0; i < elements; ++i) dst[i] = identity;
+        auto combine = [](vu lhs, vu rhs) -> vu {
+            return %(tree_combine)s;
+        };
+        if (stage.kind == ReductionStage::Pair) {
+            for (unsigned i = 0; i < elements; ++i)
+                dst[i] = combine(lane(left, stage.lhs, i),
+                                 lane(right, stage.rhs, i));
+        } else if (stage.kind == ReductionStage::Fold) {
+            for (unsigned i = 0; i < stage.width; ++i)
+                dst[i] = combine(lane(left, stage.lhs, i),
+                                 lane(right, stage.rhs, i + stage.width));
+        } else {
+            xc->getRegOperand(this, oldDstIdx, &result);
+            if (vl != 0) {
+                RiscvISAInst::VecRegContainer seed;
+                xc->getRegOperand(this, 2, &seed);
+                bool any = false;
+                for (unsigned ei = 0; ei < vl && !any; ++ei)
+                    any = active(ei);
+                dst[0] = any ? combine(seed.as<vu>()[0],
+                                      lane(left, stage.lhs, 0)) :
+                               seed.as<vu>()[0];
+                if (machInst.vtype8.vta)
+                    for (unsigned i = 1; i < elements; ++i) dst[i] = ~vu(0);
+            }
+        }
+        if (softfloat_exceptionFlags) {
+            xc->setMiscReg(MISCREG_FFLAGS_EXE, softfloat_exceptionFlags);
+            softfloat_exceptionFlags = 0;
+        }
+        xc->setRegOperand(this, 0, &result);
+        if (traceData) traceData->setData(result);
+        return NoFault;
+    }
+    using VectorArithMicroInst::generateDisassembly;
+};
+
+}};
+
+
 def template VectorReduceFloatMacroConstructor {{
 
 template<typename ElemType>
 %(class_name)s<ElemType>::%(class_name)s(ExtMachInst _machInst)
     : %(base_class)s("%(mnemonic)s", _machInst, %(op_class)s)
 {
+    // Invalid fractional shapes must follow the existing illegal-VTYPE path,
+    // including during speculative decode, rather than assert in the planner.
+    if (%(tree_reduction)s && _machInst.vectorReductionTree &&
+        VLEN / sew * vflmul >= 1) {
+        const unsigned chunks = vflmul < 1 ? 1 : vflmul;
+        const unsigned elements = VLEN / sew * (vflmul < 1 ? vflmul : 1);
+        unsigned index = 0;
+        for (const auto &stage : reductionTree(chunks, elements)) {
+            auto microop = new %(class_name)sTreeMicro<ElemType>(
+                _machInst, index++, stage);
+            microop->setDelayedCommit();
+            this->microops.push_back(microop);
+        }
+        this->microops.front()->setFirstMicroop();
+        this->microops.back()->setLastMicroop();
+        return;
+    }
+
     const uint32_t num_reduce_microops =
         vflmul < 1 ? 1 : vflmul;
 

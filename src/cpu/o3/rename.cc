@@ -44,6 +44,8 @@
 #include <algorithm>
 #include <list>
 
+#include "arch/riscv/insts/vector.hh"
+#include "arch/riscv/regs/vector.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/limits.hh"
@@ -51,6 +53,7 @@
 #include "debug/Activity.hh"
 #include "debug/O3PipeView.hh"
 #include "debug/Rename.hh"
+#include "debug/VectorOldVd.hh"
 #include "params/BaseO3CPU.hh"
 
 namespace gem5
@@ -58,6 +61,93 @@ namespace gem5
 
 namespace o3
 {
+
+namespace
+{
+
+struct OldVdIgnoreResult
+{
+    bool ignored = false;
+    bool oldVdWasUnready = false;
+    bool oldVdWasLastSrc = false;
+    enums::OpClass opClass = enums::No_OpClass;
+};
+
+OldVdIgnoreResult
+tryIgnoreVectorOldVd(const DynInstPtr &inst, const Scoreboard &scoreboard,
+                     bool enableVectorOldVdElim,
+                     const std::string &vectorOldVdElimMode)
+{
+    OldVdIgnoreResult result;
+
+    if (!enableVectorOldVdElim) {
+        return result;
+    }
+
+    auto *vec_inst =
+        dynamic_cast<const RiscvISA::VectorMicroInst *>(inst->staticInst.get());
+    if (!vec_inst || vec_inst->oldDstIdx < 0 || vec_inst->vlsrcIdx < 0) {
+        return result;
+    }
+
+    if (!RiscvISA::oldVdElimModeAllows(
+            vectorOldVdElimMode, RiscvISA::OldVdElimStage::Rename,
+            inst->opClass())) {
+        return result;
+    }
+
+    if (vec_inst->oldDstIdx >= inst->numSrcRegs() ||
+        vec_inst->vlsrcIdx >= inst->numSrcRegs()) {
+        return result;
+    }
+
+    auto vl_reg = inst->renamedSrcIdx(vec_inst->vlsrcIdx);
+    auto old_vd_reg = inst->renamedSrcIdx(vec_inst->oldDstIdx);
+    if (vl_reg->is(InvalidRegClass) ||
+        !scoreboard.hasVlSummary(vl_reg) ||
+        old_vd_reg->is(InvalidRegClass)) {
+        return result;
+    }
+
+    const bool vl_is_nonzero = scoreboard.vlIsNonZero(vl_reg);
+    const bool vl_is_vlmax = scoreboard.vlIsVlmax(vl_reg);
+    const bool ignore = vec_inst->canIgnoreOldVd(
+        vl_is_nonzero, vl_is_vlmax, inst->vectorVstartIsZero());
+    DPRINTF(VectorOldVd,
+            "decision stage=%s sn=%llu pc=%#x ignore=%d vstart_zero=%d "
+            "vl_nonzero=%d vlmax=%d old_ready=%d\n",
+            "rename", inst->seqNum, inst->pcState().instAddr(), ignore,
+            inst->vectorVstartIsZero(), vl_is_nonzero, vl_is_vlmax,
+            inst->readySrcIdx(vec_inst->oldDstIdx));
+    if (!ignore) {
+        return result;
+    }
+
+    const bool old_vd_ready = inst->readySrcIdx(vec_inst->oldDstIdx);
+    result.oldVdWasUnready = !old_vd_ready;
+    result.oldVdWasLastSrc =
+        result.oldVdWasUnready &&
+        (inst->getNumSrcRegReady() + 1 == inst->numSrcRegs());
+
+    if (!old_vd_ready) {
+        inst->markSrcRegReady(vec_inst->oldDstIdx);
+    }
+    inst->renameSrcReg(vec_inst->oldDstIdx,
+        VirtRegId(UnifiedRenameMap::getInvalid()));
+
+    DPRINTF(Rename,
+            "[sn:%llu] ignore old_vd src%d at rename when "
+            "vl_nonzero=%d vl_is_vlmax=%d.\n",
+            inst->seqNum, vec_inst->oldDstIdx,
+            vl_is_nonzero, vl_is_vlmax);
+
+    inst->eliminateVectorOldVd(vec_inst->oldDstIdx);
+    result.ignored = true;
+    result.opClass = inst->opClass();
+    return result;
+}
+
+} // namespace
 
 Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
     : ratSnapshotActive(params.robWalkPolicy == ROBWalkPolicy::NaiveCpt),
@@ -97,6 +187,7 @@ Rename::Rename(CPU *_cpu, const BaseO3CPUParams &params)
         renameMap[tid] = nullptr;
         stalls[tid] = {false, false};
         finalCommitSeq[tid] = 0;
+        vectorOldVdBarrier[tid] = 0;
         releaseSeq[tid] = 0;
     }
 
@@ -156,6 +247,37 @@ Rename::RenameStats::RenameStats(CPU *cpu, Rename *rename)
                "Number of vector rename lookups"),
       ADD_STAT(vecPredLookups, statistics::units::Count::get(),
                "Number of vector predicate rename lookups"),
+      ADD_STAT(vecOldVdIgnores, statistics::units::Count::get(),
+               "Number of vector old_vd operands ignored at rename"),
+      ADD_STAT(vecOldVdUnreadyIgnores, statistics::units::Count::get(),
+               "Number of unready vector old_vd operands ignored at rename"),
+      ADD_STAT(vecOldVdLastSrcIgnores, statistics::units::Count::get(),
+               "Number of vector old_vd operands that were the last unready "
+               "source ignored at rename"),
+      ADD_STAT(vecOldVdVectorIntegerArithIgnores,
+               statistics::units::Count::get(),
+               "Number of vector integer arithmetic old_vd operands ignored "
+               "at rename"),
+      ADD_STAT(vecOldVdVectorFloatArithIgnores, statistics::units::Count::get(),
+               "Number of floating-point arithmetic old_vd operands ignored"),
+      ADD_STAT(vecOldVdVectorUnitStrideLoadIgnores,
+               statistics::units::Count::get(),
+               "Number of vector unit-stride load old_vd operands ignored "
+               "at rename"),
+      ADD_STAT(vecOldVdOtherVectorMemoryIgnores,
+               statistics::units::Count::get(),
+               "Number of other vector memory old_vd operands ignored at "
+               "rename"),
+      ADD_STAT(vecOldVdOtherOpClassIgnores, statistics::units::Count::get(),
+               "Number of other-opclass old_vd operands ignored at rename"),
+      ADD_STAT(vectorConfigOverlaps, statistics::units::Count::get(),
+               "Renamed legal immediate VSETs allowed to overlap"),
+      ADD_STAT(vectorConfigSerialized, statistics::units::Count::get(),
+               "Renamed VSETs retaining serialization in overlap mode"),
+      ADD_STAT(vectorConfigVstartForwards, statistics::units::Count::get(),
+               "Vector micro-ops capturing a dominating VSET vstart reset"),
+      ADD_STAT(vectorConfigStateSquashes, statistics::units::Count::get(),
+               "Pending VSET reset/barrier events discarded by squash"),
       ADD_STAT(committedMaps, statistics::units::Count::get(),
                "Number of HB maps that are committed"),
       ADD_STAT(undoneMaps, statistics::units::Count::get(),
@@ -303,6 +425,8 @@ void
 Rename::clearStates(ThreadID tid)
 {
     stalls[tid].iew = false;
+    vectorConfigState[tid].clear();
+    vectorOldVdBarrier[tid] = 0;
     ratSnapshotBuffer[tid].clear();
     numRatSnapshotInUse[tid] = 0;
     lastRatSnapshotDistance[tid] = 0;
@@ -319,6 +443,8 @@ Rename::resetStage()
 
         stalls[tid].iew = false;
         finalCommitSeq[tid] = 0;
+        vectorOldVdBarrier[tid] = 0;
+        vectorConfigState[tid].clear();
         releaseSeq[tid] = 0;
         ratSnapshotBuffer[tid].clear();
         numRatSnapshotInUse[tid] = 0;
@@ -358,6 +484,7 @@ Rename::isDrained() const
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         if (!historyBuffer[tid].empty() ||
             !fixedbuffer[tid].empty() ||
+            !vectorConfigState[tid].empty() ||
             !ratSnapshotBuffer[tid].empty())
             return false;
     }
@@ -376,6 +503,7 @@ Rename::drainSanityCheck() const
     for (ThreadID tid = 0; tid < numThreads; tid++) {
         assert(historyBuffer[tid].empty());
         assert(fixedbuffer[tid].empty());
+        assert(vectorConfigState[tid].empty());
         assert(ratSnapshotBuffer[tid].empty());
         assert(numRatSnapshotInUse[tid] == 0);
     }
@@ -636,6 +764,11 @@ Rename::releasePhysRegs()
             !fromCommit->commitInfo[tid].robSquashing) {
 
             finalCommitSeq[tid] = fromCommit->commitInfo[tid].doneSeqNum;
+            auto &states = vectorConfigState[tid];
+            while (!states.empty() &&
+                   states.front().seq <= finalCommitSeq[tid]) {
+                states.pop_front();
+            }
             releaseSeq[tid] =
                 historyBuffer[tid].empty() ? 0 : historyBuffer[tid].back().instSeqNum;
         }
@@ -961,6 +1094,18 @@ Rename::tryFreePReg(PhysRegIdPtr preg, ThreadID tid)
 void
 Rename::doSquash(const InstSeqNum &squashed_seq_num, ThreadID tid)
 {
+    auto &states = vectorConfigState[tid];
+    while (!states.empty() && states.back().seq > squashed_seq_num) {
+        DPRINTF(Rename, "[tid:%i] [sn:%llu] Squash vector config state "
+                "reset=%d.\n", tid, states.back().seq,
+                states.back().resetsVstart);
+        states.pop_back();
+        ++stats.vectorConfigStateSquashes;
+    }
+    // A discarded CSR must not suppress early elimination indefinitely.
+    // Waiting for the surviving boundary is conservative for older barriers.
+    vectorOldVdBarrier[tid] =
+        std::min(vectorOldVdBarrier[tid], squashed_seq_num);
     if (ratSnapshotActive)
         squashSnapshot(squashed_seq_num, tid);
 
@@ -1187,6 +1332,75 @@ Rename::renameSrcRegs(const DynInstPtr &inst, ThreadID tid)
 
         ++stats.lookups;
     }
+
+    if (cpu->enableVectorConfigOverlap) {
+        auto &states = vectorConfigState[tid];
+        if (inst->vectorConfigOverlaps() || inst->isSerializeAfter()) {
+            const bool reset = inst->vectorConfigOverlaps();
+            assert(states.empty() || states.back().seq < inst->seqNum);
+            states.push_back({inst->seqNum, reset});
+            DPRINTF(Rename, "[tid:%i] [sn:%llu] Vector config state "
+                    "reset=%d.\n", tid, inst->seqNum, reset);
+        }
+        if (inst->staticInst->isVectorConfig()) {
+            if (inst->vectorConfigOverlaps())
+                ++stats.vectorConfigOverlaps;
+            else
+                ++stats.vectorConfigSerialized;
+        }
+        if (inst->isVector() && !states.empty() &&
+            states.back().resetsVstart) {
+            inst->captureVectorVstartReset(states.back().seq);
+            ++stats.vectorConfigVstartForwards;
+            DPRINTF(Rename, "[tid:%i] [sn:%llu] Forward logical vstart=0 "
+                    "from VSET [sn:%llu].\n",
+                    tid, inst->seqNum, states.back().seq);
+        }
+    }
+
+    // Serialization is enforced at dispatch, so a younger instruction can
+    // already be renamed before an older CSR updates vstart. The early path
+    // requires committed serialization progress; IQ admission can retry once
+    // that barrier has passed. Keep a per-instruction proof for execution.
+    if (cpu->enableVectorOldVdElim) {
+        if (inst->isSerializeAfter()) {
+            vectorOldVdBarrier[tid] = inst->seqNum;
+        }
+        if (inst->isVector()) {
+            inst->captureVectorVstart(
+                finalCommitSeq[tid] >= vectorOldVdBarrier[tid] &&
+                tc->readMiscReg(RiscvISA::MISCREG_VSTART) == 0);
+        }
+    }
+    const auto old_vd_ignore =
+        tryIgnoreVectorOldVd(inst, *scoreboard, cpu->enableVectorOldVdElim,
+                             cpu->vectorOldVdElimMode);
+    if (old_vd_ignore.ignored) {
+        ++stats.vecOldVdIgnores;
+        if (old_vd_ignore.oldVdWasUnready) {
+            ++stats.vecOldVdUnreadyIgnores;
+        }
+        if (old_vd_ignore.oldVdWasLastSrc) {
+            ++stats.vecOldVdLastSrcIgnores;
+        }
+        switch (RiscvISA::classifyOldVdOpClass(old_vd_ignore.opClass)) {
+          case RiscvISA::OldVdOpClassBucket::VectorIntegerArith:
+            ++stats.vecOldVdVectorIntegerArithIgnores;
+            break;
+          case RiscvISA::OldVdOpClassBucket::VectorFloatArith:
+            ++stats.vecOldVdVectorFloatArithIgnores;
+            break;
+          case RiscvISA::OldVdOpClassBucket::VectorUnitStrideLoad:
+            ++stats.vecOldVdVectorUnitStrideLoadIgnores;
+            break;
+          case RiscvISA::OldVdOpClassBucket::OtherVectorMemory:
+            ++stats.vecOldVdOtherVectorMemoryIgnores;
+            break;
+          case RiscvISA::OldVdOpClassBucket::Other:
+            ++stats.vecOldVdOtherOpClassIgnores;
+            break;
+        }
+    }
 }
 
 void
@@ -1247,6 +1461,9 @@ Rename::renameDestRegs(const DynInstPtr &inst, ThreadID tid)
 
         if (!inc_ref_of_last_dest_phy_reg) {
             scoreboard->unsetReg(rename_result.first.PhyReg());
+        }
+        if (flat_dest_regid == RiscvISA::VecRenamedVLReg) {
+            scoreboard->clearVlSummary(rename_result.first.PhyReg());
         }
 
         DPRINTF(Rename, "[tid:%i] %s arch reg x%i (%s) from %s to %s.\n", tid,

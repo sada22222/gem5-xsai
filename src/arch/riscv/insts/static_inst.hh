@@ -32,6 +32,12 @@
 
 #include <string>
 
+#include "config/gem5_enable_matrix.hh"
+
+#if GEM5_ENABLE_MATRIX
+#include "arch/riscv/matrix.hh"
+
+#endif
 #include "arch/riscv/pcstate.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/types.hh"
@@ -39,6 +45,7 @@
 #include "cpu/static_inst.hh"
 #include "cpu/thread_context.hh"
 #include "mem/packet.hh"
+
 namespace gem5
 {
 
@@ -53,23 +60,44 @@ class RiscvStaticInst : public StaticInst
   protected:
     RiscvStaticInst(const char *_mnemonic, ExtMachInst _machInst,
             OpClass __opClass) :
+#if GEM5_ENABLE_MATRIX
+        StaticInst(_mnemonic, __opClass), machInst(_machInst),
+        matrixStaticInfo_(matrixStaticInfoFromMachInst(_machInst))
+#else
         StaticInst(_mnemonic, __opClass), machInst(_machInst)
+#endif
     {}
 
   public:
     ExtMachInst machInst;
 
+#if GEM5_ENABLE_MATRIX
+    const MatrixStaticInfo &
+    matrixStaticInfo() const
+    {
+        return matrixStaticInfo_;
+    }
+
+#endif
     void
     advancePC(PCStateBase &pc) const override
     {
-        pc.as<PCState>().advance();
+        auto &riscv_pc = pc.as<PCState>();
+        if (isMicroop()) {
+            if (isLastMicroop())
+                riscv_pc.uEnd();
+            else
+                riscv_pc.uAdvance();
+        } else {
+            riscv_pc.advance();
+        }
     }
 
     void
     advancePC(ThreadContext *tc) const override
     {
         PCState pc = tc->pcState().as<PCState>();
-        pc.advance();
+        advancePC(pc);
         tc->pcState(pc);
     }
 
@@ -94,6 +122,11 @@ class RiscvStaticInst : public StaticInst
     virtual int64_t getImm() const override {
         return 0;
     }
+#if GEM5_ENABLE_MATRIX
+
+  private:
+    MatrixStaticInfo matrixStaticInfo_;
+#endif
 };
 
 /**
@@ -101,6 +134,20 @@ class RiscvStaticInst : public StaticInst
  */
 class RiscvMacroInst : public RiscvStaticInst
 {
+  public:
+    size_t numMicroops() const { return microops.size(); }
+
+    void
+    prependMicroops(const std::vector<StaticInstPtr> &prefix)
+    {
+        assert(!microops.empty());
+        if (prefix.empty())
+            return;
+        microops.front()->clearFlag(IsFirstMicroop);
+        microops.insert(microops.begin(), prefix.begin(), prefix.end());
+        microops.front()->setFirstMicroop();
+    }
+
   protected:
     std::vector<StaticInstPtr> microops;
 

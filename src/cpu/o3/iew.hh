@@ -48,16 +48,24 @@
 #include <queue>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include <boost/circular_buffer.hpp>
 
 #include "base/statistics.hh"
+#include "config/gem5_enable_matrix.hh"
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/inst_queue.hh"
 #include "cpu/o3/limits.hh"
 #include "cpu/o3/lsq.hh"
+#include "cpu/o3/vector_merge.hh"
+
+#if GEM5_ENABLE_MATRIX
+#include "cpu/o3/mls_unit.hh"
+
+#endif
 #include "cpu/o3/rob.hh"
 #include "cpu/o3/scoreboard.hh"
 #include "cpu/timebuf.hh"
@@ -358,6 +366,7 @@ class IEW
 
     /** Returns true for vector memory operations covered by completion delay. */
     bool isVectorMemCompletionDelayInst(const DynInstPtr &inst) const;
+    Cycles vectorCompletionDelayFor(const DynInstPtr &inst) const;
 
     /** Returns whether a completed instruction should wait before writeback. */
     bool shouldDelayVectorMemCompletion(const DynInstPtr &inst) const;
@@ -367,14 +376,21 @@ class IEW
 
     /** Releases vector memory completions whose delay has elapsed. */
     void processDelayedVectorMemCompletions();
+    void processVectorMergeCompletions();
+    void squashVectorMerge(ThreadID tid, InstSeqNum boundary);
 
     /** Original readyToFinish body after optional completion delay filtering. */
-    void enqueueWritebackNow(const DynInstPtr &inst);
+    void enqueueWritebackNow(const DynInstPtr &inst, bool bypass_ready = false);
+    void enqueueResultWriteback(const DynInstPtr &inst);
+    Cycles vectorResultWritebackDelayFor(const DynInstPtr &inst) const;
 
     /** Removes delayed vector memory completions squashed for one thread. */
     void squashDelayedVectorMemCompletions(ThreadID tid);
 
     bool checkSerialize(const DynInstPtr& inst);
+#if GEM5_ENABLE_MATRIX
+    bool threadNeedsScalarLsq(ThreadID tid) const;
+#endif
 
     /** Processes inputs and changes state accordingly. */
     void checkSquash();
@@ -502,6 +518,11 @@ class IEW
     void notifyPredictionApplied(const DynInstPtr &inst);
     void notifyValueAvailable(const DynInstPtr &inst, RegVal actualValue);
     void notifyValueMispredicted(const DynInstPtr &inst);
+    bool admitVectorMerge(const DynInstPtr &inst);
+    bool hasVectorMerge(InstSeqNum sequence) const
+    { return vectorMergeBuffer.contains(sequence); }
+    unsigned vectorMergeFree(bool load) const
+    { return vectorMergeBufferEntries - vectorMergeBuffer.occupancy(load); }
     /** Instruction queue. */
     InstructionQueue instQueue;
 
@@ -562,6 +583,17 @@ class IEW
 
     /** Extra delay after vector memory completion before IEW writeback. */
     const Cycles vectorMemCompletionDelay;
+    const Cycles vectorArithCompletionDelay;
+    const Cycles vectorMemResultToWritebackDelay;
+    const Cycles vectorArithResultToWritebackDelay;
+    const Cycles vectorUnitStrideLoadResponseDelay;
+    const unsigned vectorMergeBufferEntries;
+    const unsigned vectorMergeBufferOldestReserve;
+    const Cycles vectorMergeBufferDelay;
+    const unsigned vectorMergeBufferWidth;
+    VectorMergeQueue<DynInstPtr> vectorMergeBuffer;
+    std::array<unsigned, MaxThreads> vectorMergePending{};
+    std::unordered_map<InstSeqNum, Tick> vectorMergeStartTicks;
 
     /** Cycles an LSQ borrowing donor marking is held after its trigger
      *  clears, tracked separately for LQ and SQ. */
@@ -581,9 +613,13 @@ class IEW
         Tick readyTick;
         Tick enqueueTick;
         DynInstPtr inst;
+        bool bypassReady = false;
     };
 
-    std::deque<DelayedVectorMemCompletion> delayedVectorMemCompletionQ;
+    // Mixed memory/arithmetic delays need deadline order, not arrival order.
+    std::multimap<Tick, DelayedVectorMemCompletion> delayedVectorMemCompletionQ;
+    std::set<InstSeqNum> delayedVectorCompletionSeqs;
+    unsigned delayedVectorArithmeticCompletions = 0;
     std::array<unsigned, MaxThreads> delayedVectorMemCompletionCount{};
 
     bool enableStoreSetTrain;
@@ -671,6 +707,14 @@ class IEW
 
         /** Number of instructions sent to commit. */
         statistics::Vector instsToCommit;
+        statistics::Scalar vectorMergeAdmitted;
+        statistics::Scalar vectorMergeBlocked;
+        statistics::Scalar vectorMergeHeadroomBlocked;
+        statistics::Scalar vectorMergeOldestGrants;
+        statistics::Scalar vectorMergeCompleted;
+        statistics::Scalar vectorMergeSquashed;
+        statistics::Scalar vectorMergeOccupancy;
+        statistics::Scalar vectorMergeResidenceCycles;
         /** Number of instructions that writeback. */
         statistics::Vector writebackCount;
         /** Number of vector memory instructions delayed before writeback. */
@@ -685,6 +729,15 @@ class IEW
         statistics::Scalar vectorMemCompletionDelayQueueOccupancy;
         /** Number of delayed vector memory completions dropped on squash. */
         statistics::Scalar vectorMemCompletionDelaySquashedInsts;
+        statistics::Scalar vectorArithCompletionDelayedInsts;
+        statistics::Scalar vectorArithCompletionDelayCycles;
+        statistics::Scalar vectorMemResultWritebackDelayedInsts;
+        statistics::Scalar vectorArithResultWritebackDelayedInsts;
+        statistics::Scalar vectorResultWritebackDelayCycles;
+        statistics::Scalar vectorUnitStrideLoadResponseDelayedInsts;
+        statistics::Scalar vectorUnitStrideLoadResponseDelayCycles;
+        statistics::Scalar vectorArithCompletionQueueOccupancy;
+        statistics::Scalar vectorArithCompletionSquashedInsts;
         /** Number of instructions that wake consumers. */
         statistics::Vector producerInst;
         /** Number of instructions that wake up from producers. */

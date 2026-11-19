@@ -328,6 +328,23 @@ def template JumpExecute {{
     }
 }};
 
+def template CSRConstructor {{
+    %(class_name)s::%(class_name)s(ExtMachInst machInst)
+        : %(base_class)s("%(mnemonic)s", machInst, %(op_class)s)
+    {
+        %(set_reg_idx_arr)s;
+        %(constructor)s;
+        if (machInst.vlenbReadOverlap &&
+            isReadOnlyVlenbAccess(machInst.instBits)) {
+            // VLENB is constant. Keep execute-time access/fault checks,
+            // normal renamed destinations, and precise retirement.
+            flags[IsNonSpeculative] = false;
+            flags[IsSerializeAfter] = false;
+            resetOpClass(IntAluOp);
+        }
+    }
+}};
+
 def template CSRExecute {{
     Fault
     %(class_name)s::execute(ExecContext *xc,
@@ -452,6 +469,14 @@ def template CSRExecute {{
             break;
         }
 
+        // Read-only CSR legality depends on encoded write intent, even
+        // when the requested value would leave the CSR unchanged.
+        if (csr == CSR_VLENB &&
+            !isReadOnlyVlenbAccess(machInst.instBits)) {
+            return std::make_shared<IllegalInstFault>(
+                "VLENB is read-only\n", machInst);
+        }
+
         RegIndex effectiveMiscReg = midx;
         RegVal visibleMask = maskVal;
         const bool guestInterruptCsr =
@@ -466,12 +491,7 @@ def template CSRExecute {{
             visibleMask = SI_MASK & xc->readMiscReg(MISCREG_MIDELEG);
         }
 
-        if (csr == CSR_FCSR) {
-            olddata = xc->readMiscReg(MISCREG_FFLAGS) |
-                      (xc->readMiscReg(MISCREG_FRM) << FRM_OFFSET);
-        } else {
-            olddata = xc->readMiscReg(effectiveMiscReg);
-        }
+        %(csr_read)s;
         auto olddata_all = olddata;
 
         olddata &= visibleMask;
@@ -528,6 +548,7 @@ def template CSRExecute {{
                 break;
             }
         }
+        %(post_csr_write)s;
         %(op_wb)s;
         return NoFault;
     }
@@ -640,9 +661,23 @@ def format SystemOp(code, *opt_flags) {{
 }};
 
 def format CSROp(code, *opt_flags) {{
-    iop = InstObjParams(name, Name, 'CSROp', code, opt_flags)
+    iop = InstObjParams(
+        name, Name, 'CSROp',
+        {
+            'code': code,
+            'csr_read': '''
+                if (csr == CSR_FCSR) {
+                    olddata = xc->readMiscReg(MISCREG_FFLAGS) |
+                              (xc->readMiscReg(MISCREG_FRM) << FRM_OFFSET);
+                } else {
+                    olddata = xc->readMiscReg(effectiveMiscReg);
+                }
+            ''',
+            'post_csr_write': ''
+        },
+        opt_flags)
     header_output = BasicDeclare.subst(iop)
-    decoder_output = BasicConstructor.subst(iop)
+    decoder_output = CSRConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
     exec_output = CSRExecute.subst(iop)
 }};

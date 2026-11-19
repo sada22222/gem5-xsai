@@ -45,16 +45,29 @@
 
 #include <iostream>
 #include <list>
+#include <memory>
 #include <queue>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "arch/generic/pcstate.hh"
 #include "base/statistics.hh"
+#include "config/gem5_enable_matrix.hh"
+
+#if GEM5_ENABLE_MATRIX
+#include "matrix/MatrixTypes.hh"
+
+#endif
 #include "config/the_isa.hh"
 #include "cpu/activity.hh"
 #include "cpu/base.hh"
 #include "cpu/difftest.hh"
+
+#if GEM5_ENABLE_MATRIX
+#include "cpu/exec_context.hh"
+
+#endif
 #include "cpu/o3/comm.hh"
 #include "cpu/o3/commit.hh"
 #include "cpu/o3/cpu_def.hh"
@@ -90,11 +103,22 @@ class ThreadContext;
 class Checkpoint;
 class Process;
 
+#if GEM5_ENABLE_MATRIX
+namespace matrix
+{
+struct CuteRequest;
+} // namespace matrix
+
+#endif
 namespace o3
 {
 
 class ThreadContext;
 class TraceInstruction;
+#if GEM5_ENABLE_MATRIX
+class MatrixMemPort;
+struct MatrixCpuState;
+#endif
 
 /**
  * O3CPU class, has each of the stages (fetch through commit)
@@ -107,6 +131,9 @@ class CPU : public BaseCPU
     typedef std::list<DynInstPtr>::iterator ListIt;
 
     friend class ThreadContext;
+#if GEM5_ENABLE_MATRIX
+    friend class MatrixMemPort;
+#endif
 
   public:
     gem5::prefetch::Base *hintDownStream{nullptr};
@@ -145,6 +172,12 @@ class CPU : public BaseCPU
     /** The exit event used for terminating all ready-to-exit threads */
     EventFunctionWrapper threadExitEvent;
 
+#if GEM5_ENABLE_MATRIX
+    static const BaseISA::RegClasses &matrixRegClasses(
+        const BaseO3CPUParams &params);
+    void initMatrix(const BaseO3CPUParams &params);
+
+#endif
     /** Schedule tick event, regardless of its current state. */
     void
     scheduleTickEvent(Cycles delay)
@@ -215,6 +248,11 @@ class CPU : public BaseCPU
     /** Initialize the CPU */
     void init() override;
 
+#if GEM5_ENABLE_MATRIX
+    Port &getPort(const std::string &if_name,
+                  PortID idx=InvalidPortID) override;
+
+#endif
     void startup() override;
 
     /** Returns the Number of Active Threads in the CPU */
@@ -346,6 +384,26 @@ class CPU : public BaseCPU
      * might have as defined by the architecture.
      */
     void setMiscReg(int misc_reg, RegVal val, ThreadID tid);
+#if GEM5_ENABLE_MATRIX
+    bool isMatrixBackendEnabled() const { return enableMatrixBackend; }
+    void commitMatrixResetToken(
+        ThreadID tid, RegVal token_idx, InstSeqNum seq_num);
+    bool matrixShadowTokenReady(ThreadID tid, RegVal token_idx,
+                                RegVal threshold) const;
+    void commitMatrixReleaseToken(
+        ThreadID tid, RegVal token_idx, InstSeqNum seq_num);
+    bool tryIssueMatrixAmu(ThreadID tid, MatrixAmuBuffer &buffer);
+    void serviceMatrixBackend();
+    void checkMatrixResults();
+    void checkMatrixCommit(ThreadID tid, const DynInstPtr &inst);
+    void recordMatrixResponse(
+        const matrix::MatrixTimingMemoryAdapter::Request &request,
+        bool access, bool preparation);
+    void finishMatrixDifftest();
+    bool matrixHasLiveState() const;
+    bool matrixHasPendingWork() const;
+    void syncMatrixTokens();
+#endif
 
     RegVal getReg(PhysRegIdPtr phys_reg);
     RegVal getReg(VirtRegId phys_reg);
@@ -358,6 +416,11 @@ class CPU : public BaseCPU
 
     void setReg(PhysRegIdPtr phys_reg, RegVal val);
     void setReg(PhysRegIdPtr phys_reg, const void *val);
+    void setVlSummary(PhysRegIdPtr phys_reg, bool is_nonzero, bool is_vlmax);
+    void clearVlSummary(PhysRegIdPtr phys_reg);
+    bool hasVlSummary(PhysRegIdPtr phys_reg) const;
+    bool vlIsNonZero(PhysRegIdPtr phys_reg) const;
+    bool vlIsVlmax(PhysRegIdPtr phys_reg) const;
 
     /** Architectural register accessors.  Looks up in the commit
      * rename table to obtain the true physical index of the
@@ -644,6 +707,13 @@ class CPU : public BaseCPU
     /** Available thread ids in the cpu*/
     std::vector<ThreadID> tids;
 
+#if GEM5_ENABLE_MATRIX
+
+    bool enableMatrixBackend = false;
+    bool enableMatrixMemPort = false;
+    std::unique_ptr<MatrixCpuState> matrixState;
+
+#endif
     /** CPU pushRequest function, forwards request to LSQ. */
     Fault
     pushRequest(const DynInstPtr& inst, bool isLoad, uint8_t *data,
@@ -682,6 +752,9 @@ class CPU : public BaseCPU
     bool enableMoveElimination; // Control flag of register move elimination
     bool enableConstantFolding; // Control flag of Constant Folding (add-immediate elimination)
     bool enableMovImmElimination;
+    const bool enableVectorOldVdElim;
+    const std::string vectorOldVdElimMode;
+    const bool enableVectorConfigOverlap;
 
     struct CPUStats : public statistics::Group
     {

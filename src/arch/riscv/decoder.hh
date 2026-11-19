@@ -53,6 +53,12 @@ class Decoder : public InstDecoder
     //The extended machine instruction being generated
     ExtMachInst emi;
     uint32_t machInst;
+    const bool vectorReductionTree;
+    const bool vectorReductionOldVdControl;
+    const bool vectorFloatMAClass;
+    const bool vlenbReadOverlap;
+    const bool vectorScalarHelpers;
+    const bool vectorKeepVlVf;
 
     bool vtypeReady = true;
     VTYPE machVtype;
@@ -69,7 +75,14 @@ class Decoder : public InstDecoder
     StaticInstPtr decode(ExtMachInst mach_inst, Addr addr);
 
   public:
-    Decoder(const RiscvDecoderParams &p) : InstDecoder(p, &machInst)
+    Decoder(const RiscvDecoderParams &p)
+        : InstDecoder(p, &machInst),
+          vectorReductionTree(p.vectorReductionTree),
+          vectorReductionOldVdControl(p.vectorReductionOldVdControl),
+          vectorFloatMAClass(p.vectorFloatMAClass),
+          vlenbReadOverlap(p.vlenbReadOverlap),
+          vectorScalarHelpers(p.vectorScalarHelpers),
+          vectorKeepVlVf(p.vectorKeepVlVf)
     {
         reset();
     }

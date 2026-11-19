@@ -348,6 +348,8 @@ class Decode
         statistics::Scalar controlMispred;
         /** Stat for total number of decoded instructions. */
         statistics::Scalar decodedInsts;
+        statistics::Scalar vlenbReadsOverlapped;
+        statistics::Scalar vlenbReadsSerialized;
         /** Distinct SMT threads decoded in one cycle. */
         statistics::Distribution threadsDecodedPerCycle;
         /** Instructions decoded across all SMT threads in one cycle. */
