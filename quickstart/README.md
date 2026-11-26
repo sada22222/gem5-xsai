@@ -1,6 +1,6 @@
 # XSAI 构建与运行
 
-在 x86-64 Linux 上解压源码包，进入 GEM5 根目录。需要 C++ 编译器、GNU gold、Python 3 开发环境、SCons、CMake 和项目依赖（见根目录 README）。包内已提供 DRAMsim3 源码、3 GHz 配置用的 DDR 参数、tile GEMM 裸机镜像和配套的 x86-64 Linux Matrix NEMU 参考库。
+在 x86-64 Linux 上解压源码包，进入 GEM5 根目录。需要 C++ 编译器、GNU gold、Python 3 开发环境、SCons、CMake 和项目依赖（见根目录 README）。源码包附带 DRAMsim3、裸机镜像和 REF。Git 工作区使用同一版本的 DRAMsim3，将镜像放在本目录或传入镜像路径，并用 `GCBV_REF_SO` 指定 Matrix REF。共享服务器上的版本和构建方法见[Matrix 快速开始](../docs/xsai/README.md)。
 
 ```bash
 ./quickstart/xsai.sh build
@@ -29,4 +29,4 @@ DRAMsim3 来自 `umd-memsys/DRAMsim3` 的 `29817593b338`。包内镜像和参考
     '--param=system.l2_wrappers[0].prefetcher.enable_cdp=False'
 ```
 
-本快照包含单核写缓冲区的两项诊断改动，分别是写队列占用的采样时机和选中缓存行当拍的合并。使用上面的 FlashAttention 命令，计时区每次调用应为 146,203 拍、104,217 条指令，Matrix 检查应完成 216 项。该结果使用单核单线程、seed 1 和 DRAMsim3。
+本快照包含单核写缓冲区的两项诊断改动，分别是写队列占用的采样时机和选中缓存行当拍的合并。原 timing 工作区在上述 FlashAttention 配置下测得计时区每次调用为 146,203 拍、104,217 条指令，Matrix 检查完成 216 项。该结果使用单核单线程、seed 1 和 DRAMsim3。

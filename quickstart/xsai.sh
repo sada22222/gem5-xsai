@@ -15,7 +15,7 @@ case "${1:-}" in
         diff_args=(--disable-difftest)
         ;;
     difftest)
-        diff_args=(--enable-difftest "--difftest-ref-so=$root/quickstart/matrix-reference.so")
+        diff_args=(--enable-difftest "--difftest-ref-so=${GCBV_REF_SO:-$root/quickstart/matrix-reference.so}")
         ;;
     *)
         echo "Usage: $0 {build|run|difftest} [raw-image.bin [config options...]]" >&2
