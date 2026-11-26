@@ -138,6 +138,16 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       numThreads(params.numThreads),
       iewStats(cpu)
 {
+    if (enableDispatchStage) {
+        panic_if(dqSize.size() != dispWidth.size() ||
+                 (dqSize.size() != 1 && dqSize.size() != NumDQ),
+                 "Dispatch requires one shared group or three class queues "
+                 "with matching capacity and bandwidth parameters");
+        panic_if(dqSize.size() == 1 &&
+                 (dqSize.front() != renameWidth ||
+                  dispWidth.front() != renameWidth),
+                 "The shared dispatch register must hold one rename group");
+    }
     if (wbWidth > MaxWidth)
         fatal("wbWidth (%d) is larger than compiled limit (%d),\n"
              "\tincrease MaxWidth in src/cpu/o3/limits.hh\n",
@@ -2384,6 +2394,14 @@ IEW::classifyInstToDispQue(ThreadID tid, unsigned max_insts,
 {
     auto &insts_to_dispatch = fixedbuffer[tid];
 
+    // A shared rename group can fire a prefix over successive cycles.
+    // Refill its register only after the last live lane has left.
+    const bool shared_group = dqSize.size() == 1;
+    if (shared_group && !dispQue[0].empty()) {
+        blockReason = checkDispatchStall(tid, NumDQ, nullptr, -1);
+        return 0;
+    }
+
     bool emptyROB = fromCommit->commitInfo[tid].emptyROB;
 
     int insts_to_add = insts_to_dispatch.size();
@@ -2396,7 +2414,7 @@ IEW::classifyInstToDispQue(ThreadID tid, unsigned max_insts,
         if (cpu->hasHintDownStream() && ins % 10000 == 1) {
             cpu->hintDownStream->notifyIns(ins);
         }
-        int id = getInstDQType(inst);
+        const unsigned id = shared_group ? 0 : getInstDQType(inst);
         if (dispQue[id].size() < dqSize[id]) {
             if (inst->isSquashed()) {
                 ++iewStats.dispSquashedInsts;
@@ -2541,7 +2559,7 @@ IEW::dispatchInstFromDispQue()
     DynInstPtr inst;
     int dis_num_inst = 0;
 
-    for (int i = 0; i < NumDQ; i++) {
+    for (unsigned i = 0; i < dqSize.size(); ++i) {
         int dispatched = 0;
         int disp_seq = -1;
         scheduler->lookahead(dispQue[i]);
