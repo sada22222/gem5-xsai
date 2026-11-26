@@ -204,6 +204,8 @@ def configure_xsai_matrix_cpu(cpu, *, vector_banks=False):
     else:
         cpu.scheduler = MatrixKMHV3VectorScheduler()
 
+    # The speculative FMUL wakeup assumes a three-cycle producer.
+    cpu.scheduler.enableFpSpecWakeup = False
     # The XSAI scalar multiplier takes four cycles in the October model.
     for op in cpu.scheduler.descendants():
         if isinstance(op, OpDesc) and str(op.opClass) == 'FloatMult':
