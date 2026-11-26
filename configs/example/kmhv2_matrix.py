@@ -96,6 +96,8 @@ if __name__ == '__m5_main__':
             configure_xsai_timing(cpu)
             if preset == 'xsai-vector-banks':
                 cpu.enableVectorComplexDecode = True
+                for decoder in cpu.decoder:
+                    decoder.vectorKeepVlVf = True
 
     # Retention filters victim candidates; use one compatible policy for
     # all RMW modes so policy selection does not affect the comparison.
