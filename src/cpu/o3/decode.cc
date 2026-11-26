@@ -82,6 +82,7 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
       fetchToDecodeDelay(params.fetchToDecodeDelay),
       decodeToFetchDelay(params.decodeToFetchDelay),
       decodeWidth(params.decodeWidth),
+      enableVectorComplexDecode(params.enableVectorComplexDecode),
       numPreDispatchThreads(params.smtNumPreDispatchThreads),
       aggregateDecodeWidth(decodeWidth * numPreDispatchThreads),
       numThreads(params.numThreads),
@@ -103,6 +104,8 @@ Decode::Decode(CPU *_cpu, const BaseO3CPUParams &params)
              "using the legacy Decode path");
     }
     if (compactionEnabled) {
+        fatal_if(enableVectorComplexDecode,
+                 "Vector complex decode requires the in-order Decode path");
         fatal_if(params.enable_loadFusion || params.enableConstantFolding ||
                  params.enableMovImmElimination,
                  "Decode fusion compaction requires enable_loadFusion, "
@@ -166,6 +169,7 @@ Decode::startupStage()
 void
 Decode::clearStates(ThreadID tid)
 {
+    latchedVectorMacro[tid] = 0;
     decodedBranchHistory[tid].clear();
     if (compactionEnabled) {
         assert(tid == 0);
@@ -178,6 +182,7 @@ void
 Decode::resetStage()
 {
     _status = Inactive;
+    std::fill_n(latchedVectorMacro, MaxThreads, 0);
     if (compactionEnabled) {
         compactionBuffer.clear();
         nextCompactionBundle = 0;
@@ -476,6 +481,7 @@ Decode::selfSquash(const DynInstPtr &inst, ThreadID tid)
         compactionBuffer.clear();
     }
     fixedbuffer[tid].clear();
+    latchedVectorMacro[tid] = 0;
     squashBranchHistory(tid, squash_seq_num, false);
 
     // Clear per-thread stallBuffer for the squashed thread
@@ -525,6 +531,8 @@ Decode::squash(ThreadID tid)
     // Selectively remove only instructions younger than squash boundary
     {
         InstSeqNum squash_seq = fromCommit->commitInfo[tid].doneSeqNum;
+        if (latchedVectorMacro[tid] > squash_seq)
+            latchedVectorMacro[tid] = 0;
         for (auto it = fixedbuffer[tid].begin(); it != fixedbuffer[tid].end(); ) {
             if ((*it)->seqNum > squash_seq) {
                 it = fixedbuffer[tid].erase(it);
@@ -1221,11 +1229,17 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
     DPRINTF(Decode, "[tid:%i] Sending instruction to rename.\n",tid);
 
 
-    bool vec_decode_limit = false;
-
-    if (!insts_to_decode.front()->isVector()) {
-        vec_decode_limit = true;
-    }
+    const bool vec_decode_limit = !enableVectorComplexDecode &&
+                                  !insts_to_decode.front()->isVector();
+    // Fetch has already expanded each macro. Its first uop identifies the
+    // input accepted by the RTL complex decoder, including ordinary VSETs.
+    auto startsVectorMacro = [](const DynInstPtr &inst) {
+        if (inst->isSquashed() || (inst->isMicroop() &&
+                                    inst->pcState().microPC() != 0))
+            return false;
+        const auto &macro = inst->macroop ? inst->macroop : inst->staticInst;
+        return macro->isVector() || macro->isVectorConfig();
+    };
 
     std::vector<DynInstPtr> fusionInst;
     unsigned processed_insts = 0;
@@ -1233,6 +1247,12 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
            processed_insts < max_insts) {
         assert(!insts_to_decode.empty());
         if (vec_decode_limit && insts_to_decode.front()->isVector()) {
+            break;
+        }
+        const auto &head = insts_to_decode.front();
+        if (enableVectorComplexDecode && startsVectorMacro(head) &&
+            latchedVectorMacro[tid] != head->seqNum) {
+            latchedVectorMacro[tid] = head->seqNum;
             break;
         }
 
@@ -1304,6 +1324,14 @@ Decode::decodeInsts(ThreadID tid, unsigned max_insts)
             breakDecode = control_stall;
             break;
         }
+    }
+    // Accept the next macro alongside the last outputs of the previous one,
+    // even when those outputs used the last rename lane of this fetch group.
+    if (enableVectorComplexDecode && breakDecode == StallReason::NoStall &&
+        insts_to_decode.empty() && !stallBuffer[tid].empty()) {
+        const auto &next = stallBuffer[tid].front();
+        if (startsVectorMacro(next))
+            latchedVectorMacro[tid] = next->seqNum;
     }
     for (auto &fused_inst : fusionInst) {
         assert(toRename->size < MaxWidth);

@@ -300,6 +300,8 @@ class Decode
 
     /** The width of decode, in instructions. */
     unsigned decodeWidth;
+    const bool enableVectorComplexDecode;
+    InstSeqNum latchedVectorMacro[MaxThreads] = {};
     /** Distinct SMT threads allowed to decode in one cycle. */
     unsigned numPreDispatchThreads;
     /** Aggregate Decode->Rename link capacity. */

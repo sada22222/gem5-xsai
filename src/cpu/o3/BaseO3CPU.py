@@ -173,6 +173,8 @@ class BaseO3CPU(BaseCPU):
     commitToDecodeDelay = Param.Cycles(1, "Commit to decode delay")
     fetchToDecodeDelay = Param.Cycles(3, "Fetch to decode delay")
     decodeWidth = Param.Unsigned(6, "Decode width")
+    enableVectorComplexDecode = Param.Bool(
+        False, "Latch one RVV macro at a time in the vector complex decoder")
     enableDecodeFusionCompaction = Param.Bool(
         False, "Compact fused Decode output across fetch bundles (single-thread, non-trace)")
     decodeFusionBufferSize = Param.Unsigned(
