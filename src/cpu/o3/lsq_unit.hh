@@ -755,6 +755,8 @@ class LSQUnit
      */
     unsigned depCheckShift;
 
+    bool countVectorStoreFlows = false;
+
     /** Number of maximum physical SQ entries that can hold address/data. */
     const unsigned physicalSQEntries;
     /** VirtualSQ replay is meaningful only when logical capacity is larger. */
@@ -923,6 +925,7 @@ class LSQUnit
         statistics::Scalar blockedByCache;
 
         statistics::Scalar sbufferFull;
+        statistics::Scalar sbufferBankStalls;
 
         /** Store-buffer line management counters. */
         statistics::Scalar sbufferMerge;

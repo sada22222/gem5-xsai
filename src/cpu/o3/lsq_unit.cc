@@ -506,6 +506,7 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
 {
     lsqID = id;
     loadLinkedCacheAccess = params.loadLinkedCacheAccess;
+    countVectorStoreFlows = params.bankedStoreBufferEnqueue;
 
     cpu = cpu_ptr;
     iewStage = iew_ptr;
@@ -646,6 +647,8 @@ LSQUnit::LSQUnitStats::LSQUnitStats(statistics::Group *parent,
                "Number of times an access to memory failed due to the cache "
                "being blocked"),
       ADD_STAT(sbufferFull, statistics::units::Count::get(), "blocked cycle"),
+      ADD_STAT(sbufferBankStalls, statistics::units::Count::get(),
+               "Offered SQ flows rejected by the selected store-buffer bank"),
       ADD_STAT(sbufferMerge, statistics::units::Count::get(),
                "Number of stores merged into an existing store buffer line"),
       ADD_STAT(sbufferNewline, statistics::units::Count::get(),
@@ -2466,11 +2469,15 @@ LSQUnit::countStoreBufferOffloadableEntries(uint32_t max_entries) const
             continue;
         }
 
-        ++count;
+        if (countVectorStoreFlows && store_wb_it->request()->isSplit())
+            count += store_wb_it->request()->_reqs.size() -
+                     store_wb_it->request()->_numOutstandingPackets;
+        else
+            ++count;
         ++store_wb_it;
     }
 
-    return count;
+    return std::min(count, max_entries);
 }
 
 void
@@ -2535,6 +2542,16 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
                 Addr vaddr = req->getVaddr();
                 Addr paddr = req->getPaddr();
                 uint64_t offset = vaddr - vbase;
+                if (countVectorStoreFlows) {
+                    if (accepted_entries >= max_entries)
+                        break;
+                    if (!lsq->getStoreBuffer().offerLane(
+                            (paddr & cacheBlockMask) | lsqID)) {
+                        ++stats.sbufferBankStalls;
+                        offload_fail[lsqID] = true;
+                        break;
+                    }
+                }
                 DPRINTF(LSQUnit, "Spilt store idx %d [sn:%lli] insert into sbuffer\n", i, inst->seqNum);
                 assert(offset + req->getSize() <= storeWBIt->size());
                 bool success = insertStoreBuffer(
@@ -2542,13 +2559,16 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
                     req->getSize(), req->getByteEnable(), inst->seqNum);
                 if (success) {
                     request->_numOutstandingPackets++;
+                    if (countVectorStoreFlows)
+                        ++accepted_entries;
                 } else {
                     offload_fail[lsqID] = true;
                     break;
                 }
             }
             if (request->_numOutstandingPackets == request->_reqs.size()) {
-                ++accepted_entries;
+                if (!countVectorStoreFlows)
+                    ++accepted_entries;
                 request->_numOutstandingPackets = 0;
                 completeStore(storeWBIt, true);
                 storeWBIt++;
@@ -2559,6 +2579,12 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
             assert(inst->isSplitStoreAddr() ? storeWBIt->splitStoreFinish() : true);
             Addr vaddr = request->getVaddr();
             Addr paddr = request->mainReq()->getPaddr();
+            if (!lsq->getStoreBuffer().offerLane(
+                    (paddr & cacheBlockMask) | lsqID)) {
+                ++stats.sbufferBankStalls;
+                offload_fail[lsqID] = true;
+                break;
+            }
             DPRINTF(LSQUnit, "Store [sn:%lli] insert into sbuffer\n", inst->seqNum);
             // Cache-block zero requests can exceed the SQ data array size.
             // Materialize their data only when handing them to the sbuffer.

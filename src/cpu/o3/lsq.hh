@@ -50,6 +50,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <set>
 #include <string>
@@ -231,6 +232,13 @@ class LSQ
         std::vector<StoreBufferEntry *> data_vec;
         std::vector<bool> data_vld;
         std::vector<int> vld_cnt_vec;
+        bool bankedEnqueue = false;
+        bool firstEven = false;
+        bool firstReady = true;
+        unsigned inputLane = 0;
+        std::optional<Addr> firstLine;
+        int inputBank = -1;
+        unsigned freeBanks = 0;
 
         uint64_t hashKey(ThreadID tid, Addr block_paddr) const
         {
@@ -239,7 +247,10 @@ class LSQ
         }
 
       public:
-        void setData(std::vector<StoreBufferEntry *> &data_vec);
+        void setData(std::vector<StoreBufferEntry *> &data_vec, bool banked);
+        void beginEnqueue();
+        bool offerLane(std::optional<Addr> line);
+        bool usesBankedEnqueue() const { return bankedEnqueue; }
         void setMaxThread(ThreadID max_thread);
         void setEnableSpMT(bool enable);
 	    bool full() const;

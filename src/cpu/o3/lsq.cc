@@ -185,8 +185,9 @@ LSQ::StoreBufferEntry::recordForward(RequestPtr req, LSQRequest *lsqreq,
 }
 
 void
-LSQ::StoreBuffer::setData(std::vector<StoreBufferEntry *> &data_vec)
+LSQ::StoreBuffer::setData(std::vector<StoreBufferEntry *> &data_vec, bool banked)
 {
+    bankedEnqueue = banked;
     this->data_vec = data_vec;
     int way = data_vec.size();
     _size = 0;
@@ -293,9 +294,59 @@ LSQ::StoreBufferEntry *
 LSQ::StoreBuffer::getEmpty()
 {
     assert(!full());
+    if (bankedEnqueue) {
+        // The RTL priority encoders select the lowest invalid index in the
+        // selected half. The input ready mask is sampled before either write.
+        for (int i = inputBank; i < max_size; i += 2) {
+            if (!data_vld.at(i)) {
+                auto it = std::find(free_list.begin(), free_list.end(), i);
+                assert(it != free_list.end());
+                free_list.erase(it);
+                return data_vec[i];
+            }
+        }
+        panic("No free store-buffer entry in the granted bank");
+    }
     uint64_t index = free_list.back();
     free_list.pop_back();
     return data_vec[index];
+}
+
+void
+LSQ::StoreBuffer::beginEnqueue()
+{
+    if (!bankedEnqueue)
+        return;
+    if (inputLane != 0)
+        firstEven = !firstEven;
+    inputLane = 0;
+    firstLine.reset();
+    freeBanks = 0;
+    for (int index : free_list)
+        freeBanks |= 1U << (index & 1);
+}
+
+bool
+LSQ::StoreBuffer::offerLane(std::optional<Addr> line)
+{
+    if (!bankedEnqueue)
+        return true;
+    assert(inputLane < 2);
+    int first_bank = (firstEven || max_size == 1) ? 0 : 1;
+    inputBank = first_bank;
+    if (inputLane == 0)
+        firstLine = line;
+    else if (max_size > 1 && (!line || line != firstLine))
+        inputBank ^= 1;
+    ++inputLane;
+    const bool ready = freeBanks & (1U << inputBank);
+    if (inputLane == 1)
+        firstReady = ready;
+    DPRINTFR(StoreBuffer,
+            "%llu: SQ offer lane=%u bank=%d active=%d line=%#x ready=%d freeBanks=%u\n",
+            curTick(), inputLane - 1, inputBank, bool(line), line.value_or(0),
+            firstReady && ready, freeBanks);
+    return firstReady && ready;
 }
 
 void
@@ -633,6 +684,9 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
       sbufferReleaseOnMiss(params.sbufferReleaseOnMiss),
       storeBufferInactiveThreshold(params.storeBufferInactiveThreshold),
       maxStoreBufferEntriesAcceptedFromSQPerCycle(
+          params.bankedStoreBufferEnqueue ?
+          std::min({2U, params.SbufferEntries,
+                    params.MaxStoreBufferEntriesAcceptedFromSQPerCycle}) :
           params.MaxStoreBufferEntriesAcceptedFromSQPerCycle),
       enableBankConflictCheck(params.BankConflictCheck),
       sbufferBankWriteAccurately(params.sbufferBankWriteAccurately),
@@ -838,7 +892,7 @@ LSQ::LSQ(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params)
     for (uint32_t i = 0; i < sbufferEntries; ++i) {
         store_buffer_entries.push_back(new StoreBufferEntry(cpu->cacheLineSize(), i));
     }
-    storeBuffer.setData(store_buffer_entries);
+    storeBuffer.setData(store_buffer_entries, params.bankedStoreBufferEnqueue);
     storeBuffer.setMaxThread(numThreads);
     storeBuffer.setEnableSpMT(enableSpMT);
     bankOccupied.resize(dcacheSetDivNum, std::vector<bool>(numBank, false));
@@ -1680,6 +1734,7 @@ LSQ::processWriteback()
     }
 
     storeBufferWriteback();
+    storeBuffer.beginEnqueue();
 
 
     // Output backpressure is independent from SQ->SBuffer enqueue ready.

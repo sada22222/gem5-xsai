@@ -49,6 +49,7 @@ def configure_xsai_timing(cpu):
 
     # Vector memory admission, split and merge.
     cpu.enableVectorVlsuFrontend = True
+    cpu.bankedStoreBufferEnqueue = True
     cpu.vectorVlsuOperandStages = 2
     cpu.vectorVlsuIssueWidth = 2
     cpu.vectorVlsuLoadEntries = 8
