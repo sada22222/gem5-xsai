@@ -28,6 +28,10 @@
  */
 
 #include "arch/riscv/decoder.hh"
+
+#include <unordered_map>
+
+#include "arch/riscv/insts/vector_scalar.hh"
 #include "arch/riscv/isa.hh"
 #include "arch/riscv/types.hh"
 #include "base/bitfield.hh"
@@ -42,7 +46,13 @@ namespace RiscvISA
 GenericISA::BasicDecodeCache<Decoder, ExtMachInst> Decoder::defaultCache;
 
 Decoder::Decoder(const RiscvDecoderParams &p)
-    : InstDecoder(p, &machInst)
+    : InstDecoder(p, &machInst),
+      vectorReductionTree(p.vectorReductionTree),
+      vectorReductionOldVdControl(p.vectorReductionOldVdControl),
+      vectorFloatMAClass(p.vectorFloatMAClass),
+      vlenbReadOverlap(p.vlenbReadOverlap),
+      vectorScalarHelpers(p.vectorScalarHelpers),
+      vectorKeepVlVf(p.vectorKeepVlVf)
 #if GEM5_ENABLE_MATRIX
     , isa(static_cast<const ISA *>(p.isa))
 #endif
@@ -92,6 +102,18 @@ Decoder::decode(ExtMachInst mach_inst, Addr addr)
             mach_inst.instBits, addr);
 
     StaticInstPtr si = defaultCache.decode(this, mach_inst, addr);
+    if (mach_inst.vectorScalarHelpers &&
+        (si->isVector() || si->isVectorConfig())) {
+        // The underlying decode cache is shared by all decoders. Keep the
+        // transformed macro paired with its original cache entry as well.
+        static std::unordered_map<const StaticInst *, StaticInstPtr> prepared;
+        auto found = prepared.find(si.get());
+        if (found == prepared.end()) {
+            const auto transformed = prepareVectorScalarSources(si);
+            found = prepared.emplace(si.get(), transformed).first;
+        }
+        si = found->second;
+    }
 
     DPRINTF(Decode, "Decode: Decoded %s instruction: %#x\n",
             si->getName(), mach_inst);
@@ -120,12 +142,18 @@ Decoder::decode(PCStateBase &_next_pc)
     emi.matrixEnabled = isa && isa->isMatrixEnabled();
 #endif
     emi.vtype8 = this->machVtype & 0xff;
+    emi.vill = this->machVtype.vill;
+    emi.vectorReductionTree = vectorReductionTree;
+    emi.vectorReductionOldVdControl = vectorReductionOldVdControl;
+    emi.vectorFloatMAClass = vectorFloatMAClass;
+    emi.vlenbReadOverlap = vlenbReadOverlap;
+    emi.vectorScalarHelpers = vectorScalarHelpers;
+    emi.vectorKeepVlVf = vectorKeepVlVf;
     StaticInstPtr inst = decode(emi, next_pc.instAddr());
     if (inst->isVectorConfig()) {
         auto vset = static_cast<VConfOp*>(inst.get());
         if (vset->vtypeIsImm) {
             this->setVtype(vset->earlyVtype);
-            VTYPE new_vtype = vset->earlyVtype;
         }
         else {
             this->clearVtype();

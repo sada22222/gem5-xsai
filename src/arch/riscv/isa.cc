@@ -325,8 +325,10 @@ ISA::ISA(const Params &p) : BaseISA(p)
     _regClasses.emplace_back(IntRegClass, int_reg::NumRegs, debug::IntRegs, sizeof(RegVal));
     _regClasses.emplace_back(FloatRegClass, float_reg::NumRegs, debug::FloatRegs, sizeof(RegVal));
 
-    _regClasses.emplace_back(VecRegClass, NumVecRegs, debug::VecRegs, RiscvISA::VLENB);
-    _regClasses.emplace_back(VecElemClass, NumVecElemPerVecReg * NumVecRegs, debug::VecRegs, sizeof(RegVal));
+    const unsigned num_vec_regs =
+        p.vectorScalarHelpers ? NumVecRegs : VecScalarReg0;
+    _regClasses.emplace_back(VecRegClass, num_vec_regs, debug::VecRegs, RiscvISA::VLENB);
+    _regClasses.emplace_back(VecElemClass, NumVecElemPerVecReg * num_vec_regs, debug::VecRegs, sizeof(RegVal));
     _regClasses.emplace_back(VecPredRegClass, 1, debug::VecRegs, RiscvISA::VLENB);
     _regClasses.emplace_back(CCRegClass, 0, debug::IntRegs, sizeof(RegVal));
     _regClasses.emplace_back(RMiscRegClass,

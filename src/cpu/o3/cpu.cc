@@ -47,7 +47,14 @@
 #include <limits>
 
 #include "arch/riscv/regs/misc.hh"
+#include "arch/riscv/regs/vector.hh"
 #include "config/gem5_enable_matrix.hh"
+#include "params/RiscvDecoder.hh"
+
+#if GEM5_ENABLE_MATRIX
+#include "arch/riscv/matrix.hh"
+
+#endif
 #include "config/the_isa.hh"
 #include "cpu/activity.hh"
 #include "cpu/checker/cpu.hh"
@@ -75,11 +82,9 @@
 #include "sim/system.hh"
 
 #if GEM5_ENABLE_MATRIX
-#include "arch/riscv/matrix.hh"
 #include "cpu/o3/matrix_cpu_state.hh"
 
 #endif
-
 namespace gem5
 {
 
@@ -152,9 +157,19 @@ CPU::CPU(const BaseO3CPUParams &params)
       enableMoveElimination(params.enableMoveElimination),
       enableConstantFolding(params.enableConstantFolding),
       enableMovImmElimination(params.enableMovImmElimination),
+      enableVectorOldVdElim(params.enableVectorOldVdElim),
+      vectorOldVdElimMode(params.vectorOldVdElimMode),
+      enableVectorConfigOverlap(params.enableVectorConfigOverlap),
       cpuStats(this),
       valuePred(params.valuePred)
 {
+    fatal_if(vectorOldVdElimMode != "all" &&
+                 vectorOldVdElimMode != "load-dispatch-only" &&
+                 vectorOldVdElimMode != "rename-only" &&
+                 vectorOldVdElimMode != "iq-late-only" &&
+                 vectorOldVdElimMode != "arithmetic-only" &&
+                 vectorOldVdElimMode != "unit-stride-load-only",
+             "Unsupported vectorOldVdElimMode: %s", vectorOldVdElimMode);
     if (!params.switched_out) {
         _status = Running;
     } else {
@@ -718,6 +733,14 @@ void
 CPU::init()
 {
     BaseCPU::init();
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        const auto &decoder = dynamic_cast<const RiscvDecoderParams &>(
+            threadContexts[tid]->getDecoderPtr()->params());
+        const auto vec_regs = isa[tid]->regClasses().at(VecRegClass).numRegs();
+        panic_if(decoder.vectorScalarHelpers !=
+                     (vec_regs > RiscvISA::VecScalarReg0),
+                 "Vector scalar helpers require matching decoder and ISA flags");
+    }
 
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         // Set noSquashFromTC so that the CPU doesn't squash when initially
@@ -1442,6 +1465,36 @@ CPU::setReg(PhysRegIdPtr phys_reg, const void *val)
         break;
     }
     regFile.setReg(phys_reg, val);
+}
+
+void
+CPU::setVlSummary(PhysRegIdPtr phys_reg, bool is_nonzero, bool is_vlmax)
+{
+    scoreboard.setVlSummary(phys_reg, is_nonzero, is_vlmax);
+}
+
+void
+CPU::clearVlSummary(PhysRegIdPtr phys_reg)
+{
+    scoreboard.clearVlSummary(phys_reg);
+}
+
+bool
+CPU::hasVlSummary(PhysRegIdPtr phys_reg) const
+{
+    return scoreboard.hasVlSummary(phys_reg);
+}
+
+bool
+CPU::vlIsNonZero(PhysRegIdPtr phys_reg) const
+{
+    return scoreboard.vlIsNonZero(phys_reg);
+}
+
+bool
+CPU::vlIsVlmax(PhysRegIdPtr phys_reg) const
+{
+    return scoreboard.vlIsVlmax(phys_reg);
 }
 
 RegVal

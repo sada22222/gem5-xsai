@@ -348,7 +348,7 @@ CPU::initMatrix(const BaseO3CPUParams &params)
     registerExitCallback([this]() { finishMatrixDifftest(); });
     if (enableMatrixMemPort) {
         matrixState->memoryPort = std::make_unique<MatrixMemPort>(
-            name() + ".matrix_mem_port", this);
+            name() + ".matrix_mem_port", this, params.matrixRmwAcquire);
     }
     if (enableMatrixBackend) {
         constexpr unsigned detailedCuteFifoDepth = 8;
@@ -594,7 +594,8 @@ namespace gem5::o3
 
 void
 CPU::recordMatrixResponse(
-    const matrix::MatrixTimingMemoryAdapter::Request &request)
+    const matrix::MatrixTimingMemoryAdapter::Request &request,
+    bool access, bool preparation)
 {
     if (!difftestEnabled()) {
         return;
@@ -605,9 +606,10 @@ CPU::recordMatrixResponse(
              request.tid, request.seq);
     if (request.isStore) {
         it->second.packets.push_back({request.paddr, request.packetSize,
-            request.data, request.byteMask});
+            request.data, request.byteMask, access, preparation});
     }
     ++matrixState->memoryCompleted;
+    matrixState->memoryPreparation += preparation;
 }
 
 void
@@ -814,6 +816,11 @@ CPU::checkMatrixResults()
                     }
                     panic_if(expected_mask == 0,
                              "Matrix store has no expected bytes [sn:%llu]", seq);
+                    if (!packet.access) {
+                        // Preparation validates the address and response;
+                        // its continuation carries the actual store bytes.
+                        continue;
+                    }
                     panic_if(packet.byteMask != expected_mask,
                              "Matrix store request mask mismatch [tid:%u] "
                              "[sn:%llu] pc=%#llx address=%#llx stride=%llu "
@@ -830,11 +837,15 @@ CPU::checkMatrixResults()
                                      unsigned(packet.data[byte]));
                         }
                     }
-                    const uint64_t mask = packet.byteMask << offset;
-                    panic_if(line.covered & mask,
-                             "Duplicate final Matrix store byte [sn:%llu] "
-                             "address=%#llx", seq, packet.paddr);
-                    line.covered |= mask;
+                    // A direct attempt can return a preparation response.
+                    // Audit its data, but count only final accesses as writes.
+                    if (!packet.preparationOnly) {
+                        const uint64_t mask = packet.byteMask << offset;
+                        panic_if(line.covered & mask,
+                                 "Duplicate final Matrix store byte [sn:%llu] "
+                                 "address=%#llx", seq, packet.paddr);
+                        line.covered |= mask;
+                    }
                 }
                 for (const auto &[address, line] : expected) {
                     panic_if(line.covered != line.mask,
@@ -879,12 +890,12 @@ CPU::finishMatrixDifftest()
     const bool memory_pending = s.memoryPort && s.memoryPort->hasPendingRequests();
     inform("MatrixDiff committed=%llu submitted=%llu completed=%llu checked=%llu "
            "load=%llu zero=%llu mma=%llu store=%llu release=%llu sync=%llu "
-           "staleReleases=%llu outOfOrder=%llu memoryPreparation=0 "
+           "staleReleases=%llu outOfOrder=%llu memoryPreparation=%llu "
            "memorySent=%llu memoryCompleted=%llu pendingChecks=%llu "
            "pendingOwners=%llu pendingMemory=%u\n", s.committed, s.submitted,
            s.completed, s.checked, s.loadChecked, s.zeroChecked, s.mmaChecked,
            s.storeChecked, s.releaseChecked, s.syncChecked, s.staleReleases,
-           s.outOfOrder, s.memorySent,
+           s.outOfOrder, s.memoryPreparation, s.memorySent,
            s.memoryCompleted, s.checkOrder.size(), s.owners.size(), memory_pending);
     panic_if(matrixHasPendingWork() || !s.checkOrder.empty() || memory_pending ||
              s.submitted != s.checked || s.memorySent != s.memoryCompleted,
@@ -936,8 +947,9 @@ byteEnableFromMask(uint64_t byte_mask, uint32_t packet_size)
 
 } // anonymous namespace
 
-MatrixMemPort::MatrixMemPort(const std::string &name, CPU *cpu_)
-    : RequestPort(name), stats(cpu_), cpu(cpu_)
+MatrixMemPort::MatrixMemPort(const std::string &name, CPU *cpu_,
+                                bool acquire)
+    : RequestPort(name), stats(cpu_), cpu(cpu_), rmwAcquire(acquire)
 {
 }
 
@@ -969,21 +981,44 @@ MatrixMemPort::noteSourceCompletion(uint32_t source)
 }
 
 PacketPtr
-MatrixMemPort::buildPacket(const Request &request)
+MatrixMemPort::buildPacket(const Request &request, uint64_t transaction_id,
+                           bool continuation)
 {
+    const bool prepare = request.isStore && !rmwAcquire && !continuation;
+    gem5::Request::Flags flags = gem5::Request::PHYSICAL;
+    if (prepare) {
+        flags.set(gem5::Request::CLEAN | gem5::Request::INVALIDATE |
+                  gem5::Request::DST_POU);
+    }
     auto req = std::make_shared<gem5::Request>(
-        request.paddr, request.packetSize, gem5::Request::PHYSICAL,
-        cpu->dataRequestorId());
+        request.paddr, request.packetSize, flags, cpu->dataRequestorId());
     req->taskId(cpu->taskId());
     if (request.contextId != InvalidContextID) {
         req->setContext(request.contextId);
     }
-    if (request.isStore) {
+    if (request.matrixKey || transaction_id) {
+        gem5::Request::XsMetadata metadata;
+        metadata.validXsMetadata = true;
+        metadata.matrixKey = request.matrixKey & 0x3;
+        if (transaction_id) {
+            metadata.matrixTxnKind = request.isStore ?
+                gem5::Request::XsMetadata::MatrixTxnKind::Store :
+                gem5::Request::XsMetadata::MatrixTxnKind::CRead;
+            metadata.matrixTxnPhase = prepare ?
+                gem5::Request::XsMetadata::MatrixTxnPhase::Prepare :
+                gem5::Request::XsMetadata::MatrixTxnPhase::Access;
+            metadata.matrixTxnId = transaction_id;
+            metadata.matrixRmwAcquire = !request.isStore;
+            metadata.matrixTryDirect = !prepare && !continuation;
+        }
+        req->setXsMetadata(metadata);
+    }
+    if (request.isStore && !prepare) {
         assert(request.packetSize <= request.data.size());
         auto enabled = byteEnableFromMask(request.byteMask, request.packetSize);
         static bool injected = false;
         const char *fault = std::getenv("GEM5_MATRIX_TEST_FAULT");
-        if (!injected && fault &&
+        if (!injected && continuation && fault &&
             std::strcmp(fault, "store-mask") == 0) {
             for (unsigned i = 0; i < enabled.size(); ++i) {
                 if (enabled[i]) {
@@ -998,21 +1033,25 @@ MatrixMemPort::buildPacket(const Request &request)
         }
         req->setByteEnable(enabled);
     }
-    auto *pkt = new Packet(req, request.isStore ?
-        MemCmd::WriteReq : MemCmd::ReadReq);
-    auto *data = new uint8_t[request.packetSize]{};
-    if (request.isStore) {
-        std::memcpy(data, request.data.data(), request.packetSize);
+    auto *pkt = new Packet(req, prepare ? MemCmd::CleanInvalidReq :
+        (request.isStore ? MemCmd::WriteReq : MemCmd::ReadReq));
+    if (!prepare) {
+        auto *data = new uint8_t[request.packetSize];
+        if (request.isStore) {
+            std::memcpy(data, request.data.data(), request.packetSize);
+        } else {
+            std::memset(data, 0, request.packetSize);
+        }
+        pkt->dataDynamic(data);
     }
-    pkt->dataDynamic(data);
-    pkt->senderState = new SenderState(request);
+    pkt->senderState = new SenderState(request, transaction_id, continuation);
     static bool data_injected = false;
     const char *fault = std::getenv("GEM5_MATRIX_TEST_FAULT");
-    if (!data_injected && request.isStore && fault &&
+    if (!data_injected && request.isStore && continuation && fault &&
         std::strcmp(fault, "store-data") == 0) {
         for (unsigned byte = 0; byte < request.packetSize; ++byte) {
             if (!request.byteMask || (request.byteMask & (uint64_t(1) << byte))) {
-                data[byte] ^= 1;
+                pkt->getPtr<uint8_t>()[byte] ^= 1;
                 data_injected = true;
                 warn("Inject Matrix store data [tid:%u] [sn:%llu] "
                      "address=%#llx byte=%u", request.tid, request.seq,
@@ -1024,6 +1063,20 @@ MatrixMemPort::buildPacket(const Request &request)
     return pkt;
 }
 
+void
+MatrixMemPort::sendOrBlock(PacketPtr pkt)
+{
+    const auto *state = static_cast<SenderState *>(pkt->senderState);
+    if (state->continuation) {
+        blockedPackets.push_front(pkt);
+    } else {
+        blockedPackets.push_back(pkt);
+    }
+    if (!waitingForRetry) {
+        trySendBlocked();
+    }
+}
+
 bool
 MatrixMemPort::sendTimingRequest(const Request &request)
 {
@@ -1031,10 +1084,12 @@ MatrixMemPort::sendTimingRequest(const Request &request)
              "Matrix source reused before final response");
     stats.sourcesAccepted++;
     stats.sourcesMax = std::max<double>(stats.sourcesMax.value(), sourceStarted.size());
-    blockedPackets.push_back(buildPacket(request));
-    if (!waitingForRetry) {
-        trySendBlocked();
+    uint64_t transaction_id = 0;
+    if (request.isStore || (rmwAcquire && (request.matrixKey & 0x2))) {
+        panic_if(!++nextTransactionId, "Matrix transaction ID wrapped");
+        transaction_id = nextTransactionId;
     }
+    sendOrBlock(buildPacket(request, transaction_id));
     return true;
 }
 
@@ -1046,11 +1101,25 @@ MatrixMemPort::recvTimingResp(PacketPtr pkt)
              "Matrix memory response missing sender state");
 
     const uint32_t source_id = state->request.sourceId;
-    const bool valid_response = state->request.isStore ?
-        pkt->cmd == MemCmd::WriteResp :
-        (pkt->cmd == MemCmd::ReadResp ||
-         pkt->cmd == MemCmd::ReadRespWithInvalidate);
-    panic_if(!valid_response,
+    if (pkt->cmd == MemCmd::CleanInvalidResp) {
+        panic_if(!state->transactionId || state->continuation,
+                 "Unexpected Matrix preparation response");
+        cpu->recordMatrixResponse(state->request, state->access, true);
+        const Request request = state->request;
+        const uint64_t transaction_id = state->transactionId;
+        delete pkt->senderState;
+        pkt->senderState = nullptr;
+        delete pkt;
+
+        sendOrBlock(buildPacket(request, transaction_id, true));
+        cpu->activityRec.activity();
+        cpu->scheduleTickEvent(Cycles(0));
+        return true;
+    }
+
+    panic_if(!state->access ||
+             pkt->cmd != (state->request.isStore ?
+                          MemCmd::WriteResp : MemCmd::ReadResp),
              "Matrix memory received unexpected response command %s",
              pkt->cmd.toString());
     const bool has_data = pkt->hasData() && pkt->getSize() != 0;
@@ -1061,7 +1130,7 @@ MatrixMemPort::recvTimingResp(PacketPtr pkt)
         std::memcpy(data.data(), pkt->getPtr<uint8_t>(), data.size());
     }
 
-    cpu->recordMatrixResponse(state->request);
+    cpu->recordMatrixResponse(state->request, state->access, false);
     delete pkt->senderState;
     pkt->senderState = nullptr;
     delete pkt;
@@ -1086,7 +1155,8 @@ MatrixMemPort::trySendBlocked()
     while (!blockedPackets.empty()) {
         PacketPtr pkt = blockedPackets.front();
         auto *sender = static_cast<SenderState *>(pkt->senderState);
-        if (cpu->difftestEnabled() && sender->request.isStore) {
+        sender->access = pkt->cmd != MemCmd::CleanInvalidReq;
+        if (cpu->difftestEnabled() && sender->access && sender->request.isStore) {
             auto &observed = sender->request;
             observed.paddr = pkt->getAddr();
             observed.packetSize = pkt->getSize();

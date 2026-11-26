@@ -61,6 +61,7 @@ output header {{
 #include "arch/riscv/matrix.hh"
 
 #endif
+#include "arch/riscv/insts/reduction_tree.hh"
 #include "arch/riscv/insts/unknown.hh"
 #include "arch/riscv/insts/vector.hh"
 #include "cpu/static_inst.hh"

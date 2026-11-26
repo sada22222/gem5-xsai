@@ -139,6 +139,31 @@ IEW::initMatrix(const BaseO3CPUParams &params)
 }
 
 bool
+IEW::needsScalarLsqReservation(ThreadID tid) const
+{
+    if (!enableDispatchStage) {
+        return !cpu->getRename()->onlyMatrixMemToRename(tid);
+    }
+
+    // With independent DQs, only their heads and the rename buffer head
+    // can compete for scalar LSQ slots this cycle.
+    const auto uses_scalar_lsq = [](const DynInstPtr &inst) {
+        return inst->opClass() != MatrixMemOp && inst->isMemRef() &&
+               (inst->isAtomic() || inst->isLoad() || inst->isStore());
+    };
+    if (!fixedbuffer[tid].empty() && uses_scalar_lsq(fixedbuffer[tid].front())) {
+        return true;
+    }
+    for (const auto &queue : dispQue) {
+        if (!queue.empty() && queue.front()->threadNumber == tid &&
+            uses_scalar_lsq(queue.front())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
 Rename::onlyMatrixMemToRename(ThreadID tid) const
 {
     // IEW runs before Rename::moveInstsToBuffer(). Include this cycle's

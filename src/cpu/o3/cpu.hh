@@ -396,7 +396,8 @@ class CPU : public BaseCPU
     void checkMatrixResults();
     void checkMatrixCommit(ThreadID tid, const DynInstPtr &inst);
     void recordMatrixResponse(
-        const matrix::MatrixTimingMemoryAdapter::Request &request);
+        const matrix::MatrixTimingMemoryAdapter::Request &request,
+        bool access, bool preparation);
     void finishMatrixDifftest();
     bool matrixHasLiveState() const;
     bool matrixHasPendingWork() const;
@@ -418,6 +419,11 @@ class CPU : public BaseCPU
 
     void setReg(PhysRegIdPtr phys_reg, RegVal val);
     void setReg(PhysRegIdPtr phys_reg, const void *val);
+    void setVlSummary(PhysRegIdPtr phys_reg, bool is_nonzero, bool is_vlmax);
+    void clearVlSummary(PhysRegIdPtr phys_reg);
+    bool hasVlSummary(PhysRegIdPtr phys_reg) const;
+    bool vlIsNonZero(PhysRegIdPtr phys_reg) const;
+    bool vlIsVlmax(PhysRegIdPtr phys_reg) const;
 
     /** Architectural register accessors.  Looks up in the commit
      * rename table to obtain the true physical index of the
@@ -749,6 +755,9 @@ class CPU : public BaseCPU
     bool enableMoveElimination; // Control flag of register move elimination
     bool enableConstantFolding; // Control flag of Constant Folding (add-immediate elimination)
     bool enableMovImmElimination;
+    const bool enableVectorOldVdElim;
+    const std::string vectorOldVdElimMode;
+    const bool enableVectorConfigOverlap;
 
     struct CPUStats : public statistics::Group
     {

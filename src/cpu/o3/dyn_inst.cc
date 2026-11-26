@@ -700,7 +700,8 @@ DynInst::printDisassemblyAndResult(const std::string &site) const
             staticInst->disassemble(pcState().instAddr()));
     if (instResult.size() > 0) {
         DPRINTFR(CommitTrace, ", res: %#lx", instResult.front().as<uint64_t>());
-    } else if (numDestRegs() > 0 && isVector()) {
+    } else if (numDestRegs() > 0 && isVector() &&
+               destRegIdx(0).is(VecRegClass)) {
         uint64_t val[RiscvISA::NumVecElemPerVecReg];
         cpu->getArchReg(destRegIdx(0), val, threadNumber);
         std::string s_val;

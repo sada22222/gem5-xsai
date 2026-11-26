@@ -1,6 +1,7 @@
 #ifndef __CPU_O3_ISSUE_QUEUE_HH__
 #define __CPU_O3_ISSUE_QUEUE_HH__
 
+#include <cstddef>
 #include <cstdint>
 #include <list>
 #include <map>
@@ -15,6 +16,7 @@
 #include <boost/dynamic_bitset/dynamic_bitset.hpp>
 #include <boost/heap/priority_queue.hpp>
 
+#include "arch/riscv/vector_timing.hh"
 #include "base/statistics.hh"
 #include "base/stats/group.hh"
 #include "config/gem5_enable_matrix.hh"
@@ -23,6 +25,10 @@
 #include "cpu/o3/dyn_inst_ptr.hh"
 #include "cpu/o3/fp_wakeup.hh"
 #include "cpu/o3/smt_sched.hh"
+#include "cpu/o3/vector_datapath.hh"
+#include "cpu/o3/vector_divide_queue.hh"
+#include "cpu/o3/vector_fixed_fu.hh"
+#include "cpu/o3/vector_vlsu_front.hh"
 #include "cpu/reg_class.hh"
 #include "cpu/timebuf.hh"
 #include "enums/SMTQueuePolicy.hh"
@@ -223,6 +229,16 @@ class IssueQue : public SimObject
     std::unordered_set<InstSeqNum> vectorReadyQSeqs;
     EventFunctionWrapper vectorReadyQEvent;
 
+    Cycles vectorAddressPrepareDelay = Cycles(0);
+    Cycles vectorLoadIssueDelay = Cycles(0);
+    Cycles vectorStoreIssueDelay = Cycles(0);
+    Cycles vectorScalarPrepareDelay = Cycles(0);
+    // Keep eligibility separate from FU latency. Records live until commit
+    // or squash so a memory replay does not pay preparation a second time.
+    std::unordered_map<InstSeqNum, Tick> vectorFixedIssueReadyTicks;
+    std::multimap<Tick, DynInstPtr> vectorFixedIssueQ;
+    EventFunctionWrapper vectorFixedIssueEvent;
+
     CPU* cpu = nullptr;
     Scheduler* scheduler = nullptr;
     BaseSelector* selector = nullptr;
@@ -235,6 +251,21 @@ class IssueQue : public SimObject
     int smtIQWatermark = 0;
     int numThreads = 1;
     uint32_t threadEntries[MaxThreads] = {};
+
+    struct OldVdIgnoreResult
+    {
+        bool ignored = false;
+        bool oldVdWasUnready = false;
+        bool oldVdWasLastSrc = false;
+        enums::OpClass opClass = enums::No_OpClass;
+    };
+
+    OldVdIgnoreResult tryIgnoreVectorOldVd(const DynInstPtr &inst,
+                                          bool at_admission = false);
+    void recordOldVdIgnore(const OldVdIgnoreResult &result);
+    std::size_t removeDependencyEdges(const PhysRegIdPtr &phys_reg,
+                                      uint8_t src_idx,
+                                      const DynInstPtr &consumer);
 
     struct IssueQueStats : public statistics::Group
     {
@@ -253,6 +284,21 @@ class IssueQue : public SimObject
         statistics::Vector portBusy;
         statistics::Average avgInsts;
         statistics::Vector instsNum;
+        statistics::Scalar vecOldVdIgnores;
+        statistics::Scalar vecOldVdUnreadyIgnores;
+        statistics::Scalar vecOldVdLastSrcIgnores;
+        statistics::Scalar vecOldVdVectorIntegerArithIgnores;
+        statistics::Scalar vecOldVdVectorFloatArithIgnores;
+        statistics::Scalar vecOldVdVectorUnitStrideLoadIgnores;
+        statistics::Scalar vecOldVdOtherVectorMemoryIgnores;
+        statistics::Scalar vecOldVdOtherOpClassIgnores;
+        statistics::Scalar vectorFixedIssueDelayedInsts;
+        statistics::Scalar vectorFixedIssueDelayedLoads;
+        statistics::Scalar vectorFixedIssueDelayedStores;
+        statistics::Scalar vectorFixedIssueDelayedScalarFP;
+        statistics::Scalar vectorFixedIssueDelayCycles;
+        statistics::Scalar vectorFixedIssueSquashedInsts;
+        statistics::Scalar vectorFixedIssueQueueOccupancy;
     }* iqstats = nullptr;
 
     void replay(const DynInstPtr& inst);
@@ -281,6 +327,10 @@ class IssueQue : public SimObject
     void selectInst();
     void scheduleInst();
     void addIfReady(const DynInstPtr& inst);
+    Cycles fixedVectorIssueDelay(const DynInstPtr& inst) const;
+    bool deferFixedVectorIssue(const DynInstPtr& inst);
+    void processFixedVectorIssueQ();
+    void scheduleFixedVectorIssueEvent();
     void cancel(const DynInstPtr& inst);
     void processVectorReadyQ();
     bool issueHasOlderInsts(const DynInstPtr& replay_inst) const;
@@ -391,6 +441,43 @@ class Scheduler : public SimObject
         statistics::Scalar lldpDualSrcRegisterArithmetic;
         statistics::Distribution lldpChainLengths;
         statistics::Vector lldpArithmeticTypes;
+        statistics::Scalar vectorSemanticTimingInsts;
+        statistics::Scalar vectorSemanticTimingResultCycles;
+        statistics::Scalar vectorRfBlocked;
+        statistics::Scalar vectorRfReadSlots;
+        statistics::Scalar vectorRfForwardSources;
+        statistics::Scalar vectorVlReadSlots;
+        statistics::Scalar vectorVlReadBlocked;
+        statistics::Scalar vectorKeepVlGrants;
+        statistics::Scalar vectorKeepVlWritebacks;
+        statistics::Scalar vectorWbIssueBlocked;
+        statistics::Scalar vectorWbResultBlocked;
+        statistics::Scalar vectorWbGrants;
+        statistics::Scalar vectorOperandStageInsts;
+        statistics::Vector vectorFixedFuStarts;
+        statistics::Vector vectorFixedFuBlocked;
+        statistics::Scalar vectorFixedFuGrants;
+        statistics::Scalar vectorFixedFuCanceledGrants;
+        statistics::Scalar vectorFixedFuSquashedGrants;
+        statistics::Scalar vectorDivideAdmissions;
+        statistics::Scalar vectorDivideStarts;
+        statistics::Scalar vectorDivideInputWaitCycles;
+        statistics::Scalar vectorDivideExecutionBusyCycles;
+        statistics::Scalar vectorDivideCanceledReservations;
+        statistics::Scalar vectorDivideSquashedReservations;
+        statistics::Scalar vectorDivideBusyBlocked;
+        statistics::Scalar vectorDivideOperandBlocked;
+        statistics::Scalar vectorVlsuFrontAdmissions;
+        statistics::Scalar vectorVlsuFrontBlocked;
+        statistics::Scalar vectorVlsuWatermarkBlocked;
+        statistics::Scalar vectorVlsuReplayBypasses;
+        statistics::Scalar vectorVlsuNativeStarts;
+        statistics::Scalar vectorVlsuNativeBlocked;
+        statistics::Scalar vectorVlsuFrontCanceled;
+        statistics::Scalar vectorVlsuFrontOccupancy;
+        statistics::Scalar vectorUnitStrideLoadAdmissions;
+        statistics::Scalar vectorUnitStrideLoadAdmissionBlocked;
+        statistics::Scalar vectorUnitStrideLoadEarlyWakeupsSuppressed;
     } stats;
 
     struct disp_policy
@@ -498,6 +585,55 @@ class Scheduler : public SimObject
 
     // SMT IQ policy forwarded to each IssueQue in setCPU().
     SMTQueuePolicy smtIQPolicy = SMTQueuePolicy::Dynamic;
+    bool enableVectorRfSharing = false;
+    bool enableVectorVlSharing = false;
+    bool enableVectorWbSharing = false;
+    VectorDatapath vectorDatapath;
+    Cycles vectorVlsuOperandStages = Cycles(0);
+    int vectorDatapathUnit(const DynInstPtr &inst) const;
+    unsigned vectorReadMask(const DynInstPtr &inst);
+    void planVectorDatapath();
+    bool admitVectorDatapath(const DynInstPtr &inst);
+    void commitVectorDatapath(const DynInstPtr &inst);
+    void cancelVectorDatapath(const DynInstPtr &inst);
+    bool enableVectorFixedFuSharing = false;
+    VectorFixedFuAllocator vectorFixedFuAllocator;
+    std::array<Tick, 4> vectorFixedFuLastStart{};
+    std::array<bool, 4> vectorFixedFuStarted{};
+    RiscvISA::VectorTimingFU fixedVectorTimingFU(const DynInstPtr& inst) const;
+    void planFixedVectorFuGrants();
+    bool admitFixedVectorFu(const DynInstPtr& inst);
+    void commitFixedVectorFu(const DynInstPtr& inst);
+    bool consumeFixedVectorFu(const DynInstPtr& inst);
+    void releaseFixedVectorFu(const DynInstPtr& inst);
+    bool enableVectorVlsuFrontend = false;
+    std::unique_ptr<VectorVlsuFront<DynInstPtr>> vectorVlsuFront;
+    unsigned vectorVlsuIssueWidth = 2;
+    unsigned vectorVlsuLoadLowWatermark = 6;
+    Cycles vectorVlsuSplitLatency = Cycles(3);
+    std::unique_ptr<VectorVlsuNativeBudget> vectorVlsuNativeBudget;
+    bool isVectorVlsuInst(const DynInstPtr &inst) const;
+    bool vectorVlsuActualHead(const DynInstPtr &inst) const;
+    bool admitVectorVlsuFront(const DynInstPtr &inst);
+    void commitVectorVlsuFront(const DynInstPtr &inst);
+    void beginVectorVlsuNativeCycle();
+    bool canTakeVectorVlsuNative(const DynInstPtr &inst, bool front) const;
+    void takeVectorVlsuNative(const DynInstPtr &inst, bool front);
+    bool enableVectorSemanticTiming = false;
+    using VectorDivideResource = VectorDivideQueue<DynInstPtr>;
+    std::vector<VectorDivideResource> vectorDivideResources;
+    void forwardToFU(const DynInstPtr& inst);
+    void pumpVectorDivides();
+    bool takeVectorDivide(const DynInstPtr& inst);
+    bool hasVectorDivideWork() const;
+    RiscvISA::VectorTimingFU vectorTimingFU(const DynInstPtr& inst) const;
+    bool vectorTimingOperandsReady(const DynInstPtr& inst) const;
+    uint32_t vectorDivideResultCycles(const DynInstPtr& inst);
+    Cycles vectorArithCompletionDelay = Cycles(0);
+    unsigned vectorUnitStrideLoadIssueWidth = 0;
+    bool delayVectorUnitStrideLoadWakeup = false;
+    Tick vectorUnitStrideLoadAdmissionTick = 0;
+    unsigned vectorUnitStrideLoadAdmissions = 0;
 
     // should call at issue first/last cycle,
     void specWakeUpDependents(const DynInstPtr& inst, IssueQue* from_issue_queue);
@@ -518,6 +654,10 @@ class Scheduler : public SimObject
     unsigned getLoadPipeCount() const { return loadPipeCount; }
     unsigned getStorePipeCount() const { return storePipeCount; }
     void setCPU(CPU* cpu, LSQ* lsq, IEW* iew);
+    bool admitVectorUnitStrideLoad(const DynInstPtr& inst);
+    bool usesSharedVectorVlsu() const { return enableVectorVlsuFrontend; }
+    void cancelVectorVlsuFront(const DynInstPtr &inst);
+    void clearVectorVlsuFront(ThreadID tid, InstSeqNum boundary = 0);
     void resetDepGraph(uint64_t numPhysRegs);
     void setAllScoreBoard(PhysRegIdPtr reg);
     void setMemDepUnit(MemDepUnit* memDepUnit) { this->memDepUnit = memDepUnit; }
@@ -549,7 +689,11 @@ class Scheduler : public SimObject
 
     void writebackWakeup(const DynInstPtr& inst);
     void bypassWriteback(const DynInstPtr& inst);
+    bool admitVectorWriteback(const DynInstPtr &inst);
 
+    bool isSemanticVectorDivide(const DynInstPtr& inst) const;
+    bool admitVectorTiming(const DynInstPtr& inst);
+    void releaseVectorDivide(const DynInstPtr& inst, bool result);
     uint32_t getOpLatency(const DynInstPtr& inst);
     uint32_t getCorrectedOpLat(const DynInstPtr& inst);
     bool hasReadyInsts();

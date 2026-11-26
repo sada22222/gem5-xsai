@@ -111,6 +111,7 @@ class LSQUnit
 
     using LSQRequest = LSQ::LSQRequest;
   private:
+    bool loadLinkedCacheAccess = false;
     class LSQEntry
     {
       private:
@@ -929,6 +930,7 @@ class LSQUnit
         statistics::Scalar sbufferCreateVice;
 
         statistics::Scalar sbufferFullForward;
+        statistics::Scalar loadLinkedCacheRequired;
         statistics::Scalar sbufferPartiForward;
 
         /** Distribution of cycle latency between the first time a load

@@ -42,6 +42,7 @@
 #ifndef __CPU_O3_RENAME_HH__
 #define __CPU_O3_RENAME_HH__
 
+#include <deque>
 #include <list>
 #include <utility>
 
@@ -298,6 +299,16 @@ class Rename
     std::list<RenameHistory> historyBuffer[MaxThreads];
 
     InstSeqNum finalCommitSeq[MaxThreads] = {};
+    InstSeqNum vectorOldVdBarrier[MaxThreads] = {};
+
+    struct VectorConfigState
+    {
+        InstSeqNum seq;
+        bool resetsVstart;
+    };
+    // Ascending sequence order; at most one event per in-flight instruction.
+    // Back supplies the youngest dominating reset or serialization barrier.
+    std::deque<VectorConfigState> vectorConfigState[MaxThreads];
 
     InstSeqNum releaseSeq[MaxThreads] = {};
 
@@ -504,6 +515,18 @@ class Rename
         statistics::Scalar fpLookups;
         statistics::Scalar vecLookups;
         statistics::Scalar vecPredLookups;
+        statistics::Scalar vecOldVdIgnores;
+        statistics::Scalar vecOldVdUnreadyIgnores;
+        statistics::Scalar vecOldVdLastSrcIgnores;
+        statistics::Scalar vecOldVdVectorIntegerArithIgnores;
+        statistics::Scalar vecOldVdVectorFloatArithIgnores;
+        statistics::Scalar vecOldVdVectorUnitStrideLoadIgnores;
+        statistics::Scalar vecOldVdOtherVectorMemoryIgnores;
+        statistics::Scalar vecOldVdOtherOpClassIgnores;
+        statistics::Scalar vectorConfigOverlaps;
+        statistics::Scalar vectorConfigSerialized;
+        statistics::Scalar vectorConfigVstartForwards;
+        statistics::Scalar vectorConfigStateSquashes;
         /** Stat for total number of committed renaming mappings. */
         statistics::Scalar committedMaps;
         /** Stat for total number of mappings that were undone due to a

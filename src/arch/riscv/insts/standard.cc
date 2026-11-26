@@ -97,9 +97,18 @@ CSROp::ordering() const
       case CSR_MTOPEI: case CSR_STOPEI: case CSR_VSTOPEI:
       case CSR_MIP: case CSR_SIP: case CSR_VSIP:
       case CSR_HIP: case CSR_HVIP: case CSR_MVIP:
-      // Keep vector length reads on their existing serialized path.
-      case CSR_VL: case CSR_VLENB:
+      case CSR_VL:
         return Ordering::Serialized;
+      case CSR_VLENB:
+        return machInst.vlenbReadOverlap ? Ordering::Unordered :
+                                           Ordering::Serialized;
+#if GEM5_ENABLE_MATRIX
+      // These CSRs use architectural state; tile reads have a renamed path.
+      case CSR_XMCSR:
+      case CSR_XMXRM ... CSR_XMSATEN:
+      case CSR_XTLENB ... CSR_MSYNC:
+        return Ordering::Serialized;
+#endif
       case CSR_FFLAGS: case CSR_FCSR:
       case CSR_VXSAT: case CSR_VCSR: case CSR_VSTART:
       case CSR_SSTATUS: case CSR_VSSTATUS: case CSR_MSTATUS:

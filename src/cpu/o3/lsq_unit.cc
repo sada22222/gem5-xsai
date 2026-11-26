@@ -505,6 +505,7 @@ LSQUnit::init(CPU *cpu_ptr, IEW *iew_ptr, const BaseO3CPUParams &params,
         LSQ *lsq_ptr, unsigned id)
 {
     lsqID = id;
+    loadLinkedCacheAccess = params.loadLinkedCacheAccess;
 
     cpu = cpu_ptr;
     iewStage = iew_ptr;
@@ -651,6 +652,8 @@ LSQUnit::LSQUnitStats::LSQUnitStats(statistics::Group *parent,
                "Number of stores that allocate a new store buffer line"),
       ADD_STAT(sbufferCreateVice, statistics::units::Count::get(), "create vice"),
       ADD_STAT(sbufferFullForward, statistics::units::Count::get(), ""),
+      ADD_STAT(loadLinkedCacheRequired, statistics::units::Count::get(),
+               "Load-linked access attempts requiring a cache reservation"),
       ADD_STAT(sbufferPartiForward, statistics::units::Count::get(), ""),
       ADD_STAT(loadToUse, "Distribution of cycle latency between the "
                 "first time a load is issued and its completion"),
@@ -1840,6 +1843,7 @@ LSQUnit::executeLoadPipeSx()
                 else if (inst->needMshrArbFailReplay()) inst->issueQue->retryMem(inst);
                 else if (inst->needMshrAliasFailReplay()) inst->issueQue->retryMem(inst);
                 else if (inst->needHitInWriteBufferReplay()) inst->issueQue->retryMem(inst);
+                else if (inst->needLoadLinkedDrainReplay()) inst->issueQue->retryMem(inst);
                 else if (inst->needCacheMissReplay()) iewStage->cacheMissLdReplay(inst);
                 else if (inst->needMdpAddrReplay()) iewStage->mdpAddrReplayPipeDone(inst);
                 else if (inst->needNukeReplay()) {
@@ -3135,7 +3139,8 @@ LSQUnit::trySendPacket(bool isLoad, PacketPtr data_pkt, bool &bank_conflict, boo
     DPRINTF(LSQUnit, "Attempting to send packet for inst [sn:%llu], addr: %#x\n",
             inst->seqNum, data_pkt->getAddr());
 
-    if (isLoad) {
+    if (isLoad &&
+        !(loadLinkedCacheAccess && request->mainReq()->isLLSC())) {
         const int fwd_base =
             pkt->req->getVaddr() - request->mainReq()->getVaddr();
         const int fwd_end = fwd_base + pkt->req->getSize();
@@ -3643,6 +3648,18 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
         squashMark = false;
     }
 
+    // LR may issue before its leading synthetic fence retires. Without
+    // forwarding it must wait for older stores at the actual cache access.
+    if (loadLinkedCacheAccess && request->mainReq()->isLLSC() &&
+        !lsq->flushStores(lsqID, load_inst->seqNum)) {
+        load_inst->setLoadLinkedDrainReplay();
+        loadSetReplay(load_inst, request, true);
+        DPRINTF(LoadPipeline,
+                "Load-linked [sn:%llu] waits for older stores\n",
+                load_inst->seqNum);
+        return NoFault;
+    }
+
     // LLSC and local accesses are ISA/device special paths.  They do not use
     // the normal SQ-forwarding -> SBuffer-forwarding -> DCache-send flow.
     if (request->mainReq()->isLLSC()) {
@@ -3682,6 +3699,17 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
         request->SQforwardPackets.clear();
     }
 
+    // A forwarded load-linked value does not install CacheBlk's reservation.
+    // The paired store-conditional checks both the ISA and cache reservations.
+    const bool require_cache_reservation =
+        loadLinkedCacheAccess && request->mainReq()->isLLSC();
+    if (require_cache_reservation) {
+        ++stats.loadLinkedCacheRequired;
+        DPRINTF(LoadPipeline,
+                "Load-linked [sn:%llu] requires cache reservation\n",
+                load_inst->seqNum);
+    }
+
     // Check older, not-yet-written stores for store-to-load forwarding.
     //
     // Outcomes:
@@ -3699,7 +3727,7 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
     }
     // End once we've reached the top of the LSQ. If storeWBIt is end(), there
     // is no outstanding SQ forwarding window to scan.
-    while (storeWBIt.dereferenceable() &&
+    while (!require_cache_reservation && storeWBIt.dereferenceable() &&
            store_it != storeWBIt &&
            !load_inst->isDataPrefetch()) {
         // Move the index to one younger
@@ -3916,7 +3944,8 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
     // If no live SQ entry can satisfy the load, try the SBuffer path.  This is
     // a committed-store forwarding/bypass path, so it is only used for
     // non-split, non-prefetch loads.
-    if (!load_inst->isDataPrefetch() && !request->isSplit()) {
+    if (!require_cache_reservation &&
+        !load_inst->isDataPrefetch() && !request->isSplit()) {
         Addr blk_addr = request->mainReq()->getPaddr() & cacheBlockMask;
         auto entry = lsq->findForwardingStoreBufferEntry(
             blk_addr, lsqID);

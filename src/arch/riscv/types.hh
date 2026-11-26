@@ -66,8 +66,15 @@ typedef uint32_t MachInst;
 BitUnion64(ExtMachInst)
     Bitfield<63>        compressed;
     // More bits for vector extension
-    Bitfield<41>        matrixEnabled;
+    Bitfield<47>        matrixEnabled;
     Bitfield<40>        vill;
+    // Model choices participate in the shared static decode-cache key.
+    Bitfield<41>        vectorReductionTree;
+    Bitfield<42>        vectorFloatMAClass;
+    Bitfield<43>        vectorReductionOldVdControl;
+    Bitfield<44>        vlenbReadOverlap;
+    Bitfield<45>        vectorScalarHelpers;
+    Bitfield<46>        vectorKeepVlVf;
     SubBitUnion(vtype8, 39, 32) // exclude vill
         Bitfield<39> vma;
         Bitfield<38> vta;

@@ -184,6 +184,24 @@ class KunminghuScheduler(Scheduler):
             for port in iq.oports:
                 port.rp.clear()
 
+def kmhv3_vector_iqs():
+    """Construct the native V3 vector resources for either CPU preset."""
+    return [
+        IssueQue(name='vecIQ0', inports=2, size=16, oports=[
+            IssuePort(fu=[VecIALU(), VecIMAC(), VecMOVE(), VecFCVT(), VecFMAC()])
+        ], scheduleToExecDelay=3),
+        IssueQue(name='vecIQ1', inports=2, size=16, oports=[
+            IssuePort(fu=[VecIALU(), VecIDIV(), VecFMAC(), VecFDIV()])
+        ], scheduleToExecDelay=3),
+        IssueQue(name='vecIQ2', inports=2, size=16, oports=[
+            IssuePort(fu=[VecIALU()])
+        ], scheduleToExecDelay=3),
+        IssueQue(name='vecIQ3', inports=2, size=16, oports=[
+            IssuePort(fu=[VecIALU()])
+        ], scheduleToExecDelay=3),
+    ]
+
+
 class KMHV3Scheduler(Scheduler):
     # Increase IQ capacities to match the RTL.
     __intIQs = [
@@ -259,20 +277,7 @@ class KMHV3Scheduler(Scheduler):
                       rp=[FpRD(9,0), FpRD(10,0), FpRD(11,0)])
         ]),
     ]
-    __vecIQs = [
-        IssueQue(name='vecIQ0', inports=2, size=16, oports=[
-            IssuePort(fu=[VecIALU(), VecIMAC(), VecMOVE(), VecFCVT(), VecFMAC()])
-        ], scheduleToExecDelay=3),
-        IssueQue(name='vecIQ1', inports=2, size=16, oports=[
-            IssuePort(fu=[VecIALU(), VecIDIV(), VecFMAC(), VecFDIV()])
-        ], scheduleToExecDelay=3),
-        IssueQue(name='vecIQ2', inports=2, size=16, oports=[
-            IssuePort(fu=[VecIALU()])
-        ], scheduleToExecDelay=3),
-        IssueQue(name='vecIQ3', inports=2, size=16, oports=[
-            IssuePort(fu=[VecIALU()])
-        ], scheduleToExecDelay=3),
-    ]
+    __vecIQs = kmhv3_vector_iqs()
 
     intRegfileBanks = 2
 
@@ -493,3 +498,54 @@ class IdealScheduler(Scheduler):
 
 
 DefaultScheduler = KunminghuScheduler
+
+
+class XsaiVectorScheduler(KunminghuScheduler):
+    """Opt-in 16/16/10 vector IQs and FP port capabilities.
+
+    VFEX0/2 perform MA; VFEX1/3 perform ALU; only VFEX1 converts.
+    Each IQ uses disjoint port capabilities, as required by ReadyQue.
+    Vector RF/WB arbitration and variable-latency VF div/sqrt remain
+    existing approximations; div/sqrt still use the legacy ALU class.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        retained = [iq for iq in self.IQs if str(iq.name) != 'vecIQ0']
+        self.clear_child('IQs')
+        self.IQs = retained + [
+            IssueQue(name='vecIQ0', inports=2, size=16, oports=[
+                IssuePort(fu=[XsaiVectorMA(), VecIALU()]),
+                IssuePort(fu=[XsaiVectorALU(), XsaiVectorConvert()]),
+            ], scheduleToExecDelay=3),
+            IssueQue(name='vecIQ1', inports=2, size=16, oports=[
+                IssuePort(fu=[XsaiVectorMA(), VecIALU()]),
+                IssuePort(fu=[XsaiVectorALU()]),
+            ], scheduleToExecDelay=3),
+            IssueQue(name='vecIQ2', inports=2, size=10, oports=[
+                IssuePort(fu=[VecIALU()]),
+            ], scheduleToExecDelay=3),
+        ]
+        for channel in self.specWakeupNetwork:
+            if 'vecIQ0' in list(channel.srcs):
+                channel.srcs = list(channel.srcs) + ['vecIQ1', 'vecIQ2']
+            if 'vecIQ0' in list(channel.dsts):
+                channel.dsts = list(channel.dsts) + ['vecIQ1', 'vecIQ2']
+
+
+class KMHV3VectorScheduler(KunminghuScheduler):
+    """V3 vector IQs/FUs with KMHV2 scalar resources and wakeup policy."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        retained = [iq for iq in self.IQs
+                    if not str(iq.name).startswith('vecIQ')]
+        self.clear_child('IQs')
+        vectors = kmhv3_vector_iqs()
+        self.IQs = retained + vectors
+        vector_bank = [str(iq.name) for iq in vectors]
+        for channel in self.specWakeupNetwork:
+            if 'vecIQ0' in list(channel.srcs):
+                channel.srcs = [name for name in channel.srcs
+                                if not str(name).startswith('vecIQ')] + vector_bank
+            if 'vecIQ0' in list(channel.dsts):
+                channel.dsts = [name for name in channel.dsts
+                                if not str(name).startswith('vecIQ')] + vector_bank

@@ -314,6 +314,11 @@ class SimpleExecContext : public ExecContext
         if (reg.is(InvalidRegClass))
             return 0;
         (*execContextStats.numRegReads[reg.classValue()])++;
+        if (si->isPreparedScalarSource(idx)) {
+            TheISA::VecRegContainer value;
+            thread->getReg(reg, &value);
+            return value.as<RegVal>()[0];
+        }
         return thread->getReg(reg);
     }
 

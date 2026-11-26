@@ -403,6 +403,19 @@ validateMatrixRequest(const CuteRequest &req)
     return MatrixRequestError::UnsupportedMma;
 }
 
+enum class MatrixL2Key : uint8_t
+{
+    None = 0,
+    Matrix = 0x1,
+    MatrixModify = 0x3
+};
+
+inline uint8_t
+matrixL2KeyBits(MatrixL2Key key)
+{
+    return static_cast<uint8_t>(key) & 0x3;
+}
+
 class MatrixTimingMemoryAdapter
 {
   public:
@@ -417,6 +430,7 @@ class MatrixTimingMemoryAdapter
         ContextID contextId = InvalidContextID;
         std::array<uint8_t, 64> data = {};
         uint64_t byteMask = 0;
+        uint8_t matrixKey = matrixL2KeyBits(MatrixL2Key::None);
     };
 
     virtual ~MatrixTimingMemoryAdapter() = default;

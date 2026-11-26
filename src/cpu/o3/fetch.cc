@@ -1560,18 +1560,27 @@ Fetch::doSquash(PCStateBase &new_pc, const DynInstPtr squashInst, const InstSeqN
     }
 
     // restore vtype
-    uint8_t restored_vtype = cpu->readMiscReg(RiscvISA::MISCREG_VTYPE, tid);
+    RiscvISA::VTYPE restored_vtype =
+        cpu->readMiscReg(RiscvISA::MISCREG_VTYPE, tid);
+    bool vtype_known = true;
     for (auto& it : cpu->instList) {
-        if (!it->isSquashed() &&
+        if (it->threadNumber == tid && !it->isSquashed() &&
+            !it->isCommitted() &&
             it->seqNum <= seqNum &&
             it->staticInst->isVectorConfig()) {
             auto vset = static_cast<RiscvISA::VConfOp*>(it->staticInst.get());
             if (vset->vtypeIsImm) {
                 restored_vtype = vset->earlyVtype;
+                vtype_known = true;
+            } else {
+                vtype_known = false;
             }
         }
     }
-    decoder[tid]->as<RiscvISA::Decoder>().setVtype(restored_vtype);
+    if (vtype_known)
+        decoder[tid]->as<RiscvISA::Decoder>().setVtype(restored_vtype);
+    else
+        decoder[tid]->as<RiscvISA::Decoder>().clearVtype();
 
     // align PC to 2 bytes
     // This handles cases where PC might be odd due to speculative execution,

@@ -31,7 +31,7 @@ class MatrixMemPort : public RequestPort,
                       public matrix::MatrixTimingMemoryAdapter
 {
   public:
-    MatrixMemPort(const std::string &name, CPU *cpu);
+    MatrixMemPort(const std::string &name, CPU *cpu, bool acquire);
 
     bool connected() const override { return isConnected(); }
     bool sendTimingRequest(const Request &request) override;
@@ -54,24 +54,31 @@ class MatrixMemPort : public RequestPort,
         statistics::Scalar sourceTicksMax;
         statistics::Scalar sourcesMax;
     } stats;
-    // One entry per live backend source until its data or write response.
+    // One entry per live backend source; preparation is not completion.
     std::unordered_map<uint32_t, Tick> sourceStarted;
     void noteSourceCompletion(uint32_t source);
     struct SenderState : public Packet::SenderState
     {
-        explicit SenderState(const Request &request_)
-            : request(request_)
+        SenderState(const Request &request_, uint64_t id, bool continuation_)
+            : request(request_), transactionId(id), continuation(continuation_)
         {}
 
         Request request;
+        const uint64_t transactionId;
+        const bool continuation;
+        bool access = true;
     };
 
-    PacketPtr buildPacket(const Request &request);
+    PacketPtr buildPacket(const Request &request, uint64_t transaction_id,
+                          bool continuation = false);
+    void sendOrBlock(PacketPtr pkt);
     void trySendBlocked();
 
     CPU *cpu = nullptr;
+    const bool rmwAcquire;
     std::deque<PacketPtr> blockedPackets;
     bool waitingForRetry = false;
+    uint64_t nextTransactionId = 0;
 };
 
 /** Optional CPU-owned asynchronous state, separate from speculative MLS/AMU. */
@@ -86,6 +93,8 @@ struct MatrixCpuState
         uint32_t packetSize;
         std::array<uint8_t, 64> data;
         uint64_t byteMask;
+        bool access = true;
+        bool preparationOnly = false;
     };
     struct Owner
     {
@@ -105,7 +114,7 @@ struct MatrixCpuState
     uint64_t mmaChecked = 0, loadChecked = 0, zeroChecked = 0;
     uint64_t storeChecked = 0, releaseChecked = 0, syncChecked = 0;
     uint64_t memorySent = 0, memoryCompleted = 0;
-    uint64_t staleReleases = 0, outOfOrder = 0;
+    uint64_t staleReleases = 0, outOfOrder = 0, memoryPreparation = 0;
 
 };
 

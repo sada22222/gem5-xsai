@@ -60,6 +60,8 @@ static const OpClass IntJpOp = enums::IntJp;
 static const OpClass IntMultOp = enums::IntMult;
 static const OpClass IntDivOp = enums::IntDiv;
 static const OpClass Int2FpOp = enums::Int2Fp;
+static const OpClass VectorI2VOp = enums::VectorI2V;
+static const OpClass VectorF2VOp = enums::VectorF2V;
 static const OpClass FloatAddOp = enums::FloatAdd;
 static const OpClass FloatCmpOp = enums::FloatCmp;
 static const OpClass FloatCvtOp = enums::FloatCvt;
@@ -101,12 +103,14 @@ static const OpClass VectorWholeRegisterStoreOp
 
 static const OpClass VectorIntegerArithOp = enums::VectorIntegerArith;
 static const OpClass VectorFloatArithOp = enums::VectorFloatArith;
+static const OpClass VectorFloatMAOp = enums::VectorFloatMA;
 static const OpClass VectorFloatConvertOp = enums::VectorFloatConvert;
 static const OpClass VectorIntegerReduceOp = enums::VectorIntegerReduce;
 static const OpClass VectorFloatReduceOp = enums::VectorFloatReduce;
 static const OpClass VectorMiscOp = enums::VectorMisc;
 static const OpClass VectorIntegerExtensionOp = enums::VectorIntegerExtension;
 static const OpClass VectorConfigOp = enums::VectorConfig;
+static const OpClass VectorConfigVfOp = enums::VectorConfigVf;
 #if GEM5_ENABLE_MATRIX
 static const OpClass MatrixIntOp = enums::MatrixInt;
 static const OpClass MatrixReleaseOp = enums::MatrixRelease;

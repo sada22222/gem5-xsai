@@ -106,7 +106,8 @@ Commit::processTrapEvent(ThreadID tid)
 }
 
 Commit::Commit(CPU *_cpu, branch_prediction::BPredUnit *_bp, const BaseO3CPUParams &params)
-    : commitPolicy(params.smtCommitPolicy),
+    : dataFenceSquashAfter(params.dataFenceSquashAfter),
+      commitPolicy(params.smtCommitPolicy),
       stuckCheckEvent([this]() {
         static std::vector<DynInstPtr> debug_insts;
 
@@ -271,6 +272,8 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
       ADD_STAT(commitNonSpecStalls, statistics::units::Count::get(),
                "The number of times commit has been forced to stall to "
                "communicate backwards"),
+      ADD_STAT(dataFenceSquashes, statistics::units::Count::get(),
+               "Architectural data-fence retirement redirects"),
       ADD_STAT(recovery_bubble, "Unutilized issue-pipeline slots due to recovery from earlier miss-speculation"),
       ADD_STAT(branchMispredicts, statistics::units::Count::get(),
                "The number of times a branch was mispredicted"),
@@ -1890,7 +1893,8 @@ Commit::commitInsts()
                                     RiscvISA::MISCREG_VTYPE);
                             tc->getDecoderPtr()->as<RiscvISA::Decoder>().setVtype(new_vtype);
                         }
-                        if (hasExecutedYoungerInst(tid, head_inst->seqNum)) {
+                        if (!head_inst->vectorConfigOverlaps() &&
+                            hasExecutedYoungerInst(tid, head_inst->seqNum)) {
                             DPRINTF(Commit,
                                     "[tid:%i] [sn:%llu] Vector config "
                                     "committed with executed younger "
@@ -1996,7 +2000,20 @@ Commit::commitInsts()
 
                     // If this is an instruction that doesn't play nicely with
                     // others squash everything and restart fetch
-                    if (head_inst->isSquashAfter())
+                    const bool data_fence_squash =
+                        dataFenceSquashAfter && !head_inst->isMicroop() &&
+                        head_inst->isReadBarrier() &&
+                        head_inst->isWriteBarrier() &&
+                        (static_cast<RiscvISA::RiscvStaticInst *>(
+                            head_inst->staticInst.get())->machInst &
+                            0x707f) == 0x000f;
+                    if (data_fence_squash) {
+                        ++stats.dataFenceSquashes;
+                        DPRINTF(Commit,
+                                "Data fence retirement redirect [sn:%llu]\n",
+                                head_inst->seqNum);
+                    }
+                    if (head_inst->isSquashAfter() || data_fence_squash)
                         squashAfter(tid, head_inst);
 
                     if (drainPending) {

@@ -78,7 +78,7 @@ export GCBV_REF_SO="$NEMU_HOME/build/riscv64-nemu-interpreter-so"
 
 O3 在提交前翻译 Matrix 访存地址，提交后按序把命令交给 CUTE。A、B 矩阵和 C 累加器保存在后端寄存器文件中。`mrelease` 完成后更新 token，`macquire` 等待 token 达到指定值。
 
-Matrix 端口经 1 KiB、2 路、16 个 MSHR 的私有 `matrix_cache` 访问共享 L2。标量和 RVV 经 L1 DCache 接入同一条 L2 总线。Matrix 按 64 字节缓存行发请求，部分写使用字节掩码。CPU 和 Matrix 交换数据时仍需相应的内存屏障和 Matrix 同步指令。[端口与发射队列配置](../../configs/common/MatrixConfig.py)
+Matrix 端口直连共享 L2 的一致性交叉开关。默认配置通过 XiangShan L2 wrapper 将请求送入对应的 L2 slice。标量和 RVV 经 L1 DCache 接入同一条 L2 总线。Matrix 按 64 字节缓存行发请求，部分写使用字节掩码。CPU 和 Matrix 交换数据时仍需相应的内存屏障和 Matrix 同步指令。[端口与发射队列配置](../../configs/common/MatrixConfig.py)
 
 ## Tile CSR 地址
 

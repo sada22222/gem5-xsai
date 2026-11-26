@@ -52,10 +52,8 @@ comparison and guest startup are outside the measured interval. The runner
 requires one positive sample tagged with the requested shape and records it
 in the performance field. There is no cycle threshold.
 
-All six images use DRAMsim3 and --classic-l2. The large FlashAttention case
-hits an express-snoop assertion in CoherentXBar::recvTimingSnoopResp with
-the default XiangShan L2. FlashAttention also uses the SEW=16 RVV widening
-conversion from #1372.
+All six images use DRAMsim3 and the shared XiangShan L2. Matrix and L1
+cache ports connect to the same coherent crossbar.
 
 Run the result-parser tests with
 

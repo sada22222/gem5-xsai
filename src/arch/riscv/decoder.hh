@@ -54,6 +54,12 @@ class Decoder : public InstDecoder
     //The extended machine instruction being generated
     ExtMachInst emi;
     uint32_t machInst;
+    const bool vectorReductionTree;
+    const bool vectorReductionOldVdControl;
+    const bool vectorFloatMAClass;
+    const bool vlenbReadOverlap;
+    const bool vectorScalarHelpers;
+    const bool vectorKeepVlVf;
 
 #if GEM5_ENABLE_MATRIX
     const ISA *isa;

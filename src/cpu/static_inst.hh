@@ -115,6 +115,10 @@ class StaticInst : public RefCounted, public StaticInstFlags
 
     unsigned nf = 0;
 
+    // Scalar operand slots prepared by explicit scalar-to-vector micro-ops.
+    uint64_t preparedScalarSources = 0;
+    bool scalarToVectorHelper = false;
+
   public:
 
     /// @name Register information.
@@ -171,7 +175,8 @@ class StaticInst : public RefCounted, public StaticInstFlags
     bool isInteger()      const { return flags[IsInteger]; }
     bool isFloating()     const { return flags[IsFloating]; }
     bool isVector()       const { return flags[IsVector]; }
-    bool isVectorConfig() const { return opClass() == VectorConfigOp; }
+    bool isVectorConfig() const
+    { return opClass() == VectorConfigOp || opClass() == VectorConfigVfOp; }
     bool isSegLoad()      const { return flags[IsSegLoad]; }
 
     bool isControl()      const { return flags[IsControl]; }
@@ -225,7 +230,28 @@ class StaticInst : public RefCounted, public StaticInstFlags
     void setLastMicroop() { flags[IsLastMicroop] = true; }
     void setDelayedCommit() { flags[IsDelayedCommit] = true; }
     void setFlag(Flags f) { flags[f] = true; }
+    void clearFlag(Flags f) { flags[f] = false; }
     const std::bitset<Num_Flags>& getFlags() const { return flags; }
+
+    bool
+    isPreparedScalarSource(int idx) const
+    {
+        return idx >= 0 && idx < 64 &&
+               (preparedScalarSources & (uint64_t(1) << idx));
+    }
+
+    void
+    prepareScalarSource(int idx, const RegId &temporary)
+    {
+        panic_if(idx < 0 || idx >= 64, "Scalar source slot exceeds mask");
+        assert(srcRegIdx(idx).is(IntRegClass) ||
+               srcRegIdx(idx).is(FloatRegClass));
+        assert(temporary.is(VecRegClass));
+        setSrcRegIdx(idx, temporary);
+        preparedScalarSources |= uint64_t(1) << idx;
+    }
+
+    bool isScalarToVectorHelper() const { return scalarToVectorHelper; }
 
     /// Operation class.  Used to select appropriate function unit in issue.
     OpClass opClass() const { return _opClass; }

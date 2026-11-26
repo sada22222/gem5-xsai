@@ -75,7 +75,8 @@ class OpClass(Enum):
 
             'VectorIntegerArith', 'VectorFloatArith', 'VectorFloatConvert',
             'VectorIntegerReduce', 'VectorFloatReduce',
-            'VectorMisc', 'VectorIntegerExtension', 'VectorConfig'
+            'VectorMisc', 'VectorIntegerExtension', 'VectorConfig',
+            'VectorFloatMA', 'VectorI2V', 'VectorF2V', 'VectorConfigVf'
             ]
     if buildEnv['GEM5_ENABLE_MATRIX']:
         vals += ['MatrixInt', 'MatrixRelease', 'MatrixCsr',

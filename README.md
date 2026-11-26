@@ -277,6 +277,12 @@ export gem5_home=`pwd`
 
 If SCons prompts you to install the gem5 code style hook, press Enter.
 
+### Matrix support
+
+Build with `--enable-matrix` to run the XSAI preset. The source package
+includes DRAMsim3, a tile GEMM image, and the matching Matrix NEMU reference.
+See [XSAI build and run commands](quickstart/README.md).
+
 ## Run Gem5
 
 Users must properly prepare workloads before running GEM5, plz read [Workflows](#workflows-how-to-run-workloads) first.
@@ -423,6 +429,10 @@ export GCBV_RESTORER=`realpath build/gcpt.bin`
 ```
 
 ## Difftest with NEMU
+
+For the Matrix extension, see the [Matrix build and run guide](src/matrix/README.md).
+It covers standalone NEMU, supplying an external Matrix reference `.so`, the
+KMHV2 GEM5 preset, supported workloads, result checks, and the eight-commit series.
 
 NEMU is used as a reference design for XS-GEM5.
 Typical workflow is as follows.

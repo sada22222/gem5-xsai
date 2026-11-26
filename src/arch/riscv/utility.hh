@@ -64,6 +64,17 @@ namespace gem5
 namespace RiscvISA
 {
 
+/** Pure CSRRS/CSRRC/CSRRSI/CSRRCI reads of the constant VLENB CSR. */
+inline bool
+isReadOnlyVlenbAccess(uint32_t inst_bits)
+{
+    const unsigned funct3 = (inst_bits >> 12) & 7;
+    return (inst_bits & 0x7f) == 0x73 &&
+           (inst_bits >> 20) == 0xc22 &&
+           ((inst_bits >> 15) & 0x1f) == 0 &&
+           (funct3 == 2 || funct3 == 3 || funct3 == 6 || funct3 == 7);
+}
+
 template<typename T> inline bool
 isquietnan(T val)
 {
@@ -226,6 +237,21 @@ getVflmul(uint32_t vlmul_encoding)
     return vflmul;
 }
 
+/** Apply the same VTYPE legality rules at prediction and execution. */
+inline VTYPE
+canonicalVtype(RegVal requested)
+{
+    VTYPE vtype = requested;
+    const float lmul = getVflmul(vtype.vlmul);
+    if ((requested >> 8) != 0 || vtype.vsew > 3 ||
+        lmul < 0.125f || lmul > 8 ||
+        (8U << vtype.vsew) > std::min(lmul, 1.0f) * ELEN) {
+        vtype = 0;
+        vtype.vill = 1;
+    }
+    return vtype;
+}
+
 inline uint32_t
 getVlmax(VTYPE vtype, uint32_t vlen)
 {
@@ -326,16 +352,21 @@ template<> struct double_width<uint32_t>    { using type = uint64_t;};
 template<> struct double_width<int8_t>      { using type = int16_t; };
 template<> struct double_width<int16_t>     { using type = int32_t; };
 template<> struct double_width<int32_t>     { using type = int64_t; };
+template<> struct double_width<float16_t>   { using type = float32_t;};
 template<> struct double_width<float32_t>   { using type = float64_t;};
 
 template<typename Type> struct double_widthf;
+template<> struct double_widthf<uint16_t>    { using type = float32_t;};
+template<> struct double_widthf<int16_t>     { using type = float32_t;};
 template<> struct double_widthf<uint32_t>    { using type = float64_t;};
 template<> struct double_widthf<int32_t>     { using type = float64_t;};
 
 template<typename FloatType, typename IntType = decltype(FloatType::v)> auto
 ftype(IntType a) -> FloatType
 {
-    if constexpr(std::is_same_v<uint32_t, IntType>)
+    if constexpr(std::is_same_v<uint16_t, IntType>)
+        return float16_t{a};
+    else if constexpr(std::is_same_v<uint32_t, IntType>)
         return f32(a);
     else if constexpr(std::is_same_v<uint64_t, IntType>)
         return f64(a);
@@ -538,7 +569,9 @@ template<
 > IntType
 f_to_wui(FloatType a, uint_fast8_t mode)
 {
-    if constexpr(std::is_same_v<float32_t, FloatType>)
+    if constexpr(std::is_same_v<float16_t, FloatType>)
+        return f16_to_ui32(a, mode, true);
+    else if constexpr(std::is_same_v<float32_t, FloatType>)
         return f32_to_ui64(a, mode, true);
     GEM5_UNREACHABLE;
 }
@@ -570,7 +603,9 @@ template<
 > IntType
 f_to_wi(FloatType a, uint_fast8_t mode)
 {
-    if constexpr(std::is_same_v<float32_t, FloatType>)
+    if constexpr(std::is_same_v<float16_t, FloatType>)
+        return (uint32_t)f16_to_i32(a, mode, true);
+    else if constexpr(std::is_same_v<float32_t, FloatType>)
         return (uint64_t)f32_to_i64(a, mode, true);
     GEM5_UNREACHABLE;
 }
@@ -603,7 +638,9 @@ template<
 > FloatType
 ui_to_wf(IntType a)
 {
-    if constexpr(std::is_same_v<float64_t, FloatType>)
+    if constexpr(std::is_same_v<float32_t, FloatType>)
+        return ui32_to_f32(static_cast<uint16_t>(a));
+    else if constexpr(std::is_same_v<float64_t, FloatType>)
         return ui32_to_f64(a);
     GEM5_UNREACHABLE;
 }
@@ -636,7 +673,9 @@ template<
 > FloatType
 i_to_wf(IntType a)
 {
-    if constexpr(std::is_same_v<float64_t, FloatType>)
+    if constexpr(std::is_same_v<float32_t, FloatType>)
+        return i32_to_f32(static_cast<int16_t>(a));
+    else if constexpr(std::is_same_v<float64_t, FloatType>)
         return i32_to_f64((int32_t)a);
     GEM5_UNREACHABLE;
 }
@@ -660,7 +699,9 @@ template<
 > FloatWType
 f_to_wf(FloatType a)
 {
-    if constexpr(std::is_same_v<float32_t, FloatType>)
+    if constexpr(std::is_same_v<float16_t, FloatType>)
+        return f16_to_f32(a);
+    else if constexpr(std::is_same_v<float32_t, FloatType>)
         return f32_to_f64(a);
     GEM5_UNREACHABLE;
 }

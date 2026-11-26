@@ -33,8 +33,10 @@
 
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/insts/static_inst.hh"
+#include "arch/riscv/old_vd_elim.hh"
 #include "arch/riscv/regs/misc.hh"
 #include "arch/riscv/utility.hh"
+#include "arch/riscv/vector_timing.hh"
 #include "base/bitfield.hh"
 #include "cpu/exec_context.hh"
 #include "cpu/static_inst.hh"
@@ -68,7 +70,14 @@ class VConfOp : public RiscvStaticInst
 {
   public:
     bool vtypeIsImm = false;
-    uint8_t earlyVtype = -1;
+    RegVal earlyVtype = 0;
+
+    bool
+    canOverlap() const
+    {
+        VTYPE vtype = earlyVtype;
+        return vtypeIsImm && !vtype.vill;
+    }
   protected:
     int vlsrcIdx = -1;
     int vtypesrcIdx = -1;
@@ -83,7 +92,13 @@ class VConfOp : public RiscvStaticInst
           zimm10(_extMachInst.zimm_vsetivli),
           zimm11(_extMachInst.zimm_vsetvli),
           uimm(_extMachInst.uimm_vsetivli)
-    {}
+    {
+        if (_extMachInst.vectorKeepVlVf &&
+            classifyVectorTiming(uint32_t(_extMachInst)) == VectorTimingFU::KeepVl) {
+            _opClass = VectorConfigVfOp;
+            flags[IsVector] = true;
+        }
+    }
 
     std::string generateDisassembly(
         Addr pc, const loader::SymbolTable *symtab) const override;
@@ -157,6 +172,42 @@ public:
     int oldDstIdx = -1;
     int vmsrcIdx = -1;
     int vlsrcIdx = -1;
+    bool dependOldVd = false;
+    bool writePartVd = false;
+    bool
+    canIgnoreOldVd(RegVal vl, bool vstart_is_zero) const
+    {
+        VTYPE vtype = 0;
+        vtype.vtype8 = machInst.vtype8;
+        OldVdElimInfo info;
+        info.allowElim = allowOldVdElim;
+        info.vstartIsZero = vstart_is_zero;
+        info.dependOldVd = dependOldVd;
+        info.writePartVd = writePartVd || vflmul < 1;
+        info.vm = machInst.vm;
+        info.vma = machInst.vtype8.vma;
+        info.vta = machInst.vtype8.vta;
+        info.vlNonZero = vl != 0;
+        info.vlIsVlmax = vl == getVlmax(vtype, VLEN);
+        return RiscvISA::canIgnoreOldVd(info);
+    }
+
+    bool
+    canIgnoreOldVd(bool vl_nonzero, bool vl_is_vlmax,
+                   bool vstart_is_zero) const
+    {
+        OldVdElimInfo info;
+        info.allowElim = allowOldVdElim;
+        info.vstartIsZero = vstart_is_zero;
+        info.dependOldVd = dependOldVd;
+        info.writePartVd = writePartVd || vflmul < 1;
+        info.vm = machInst.vm;
+        info.vma = machInst.vtype8.vma;
+        info.vta = machInst.vtype8.vta;
+        info.vlNonZero = vl_nonzero;
+        info.vlIsVlmax = vl_is_vlmax;
+        return RiscvISA::canIgnoreOldVd(info);
+    }
 protected:
     const uint8_t microIdx;
     const bool vm;
@@ -164,6 +215,7 @@ protected:
     const int8_t vlmul;
     const uint32_t sew;
     const float vflmul;
+    bool allowOldVdElim = false;
     VectorMicroInst(const char *mnem, ExtMachInst _machInst, OpClass __opClass,
                     uint8_t _microIdx)
         : RiscvMicroInst(mnem, _machInst, __opClass),
@@ -205,7 +257,16 @@ class VectorArithMicroInst : public VectorMicroInst
 protected:
     VectorArithMicroInst(const char *mnem, ExtMachInst _machInst,
                          OpClass __opClass, uint8_t _microIdx)
-        : VectorMicroInst(mnem, _machInst, __opClass, _microIdx)
+        : VectorMicroInst(mnem, _machInst,
+              _machInst.vectorFloatMAClass && __opClass == VectorFloatArithOp &&
+              (_machInst.vfunct6 == 0x24 ||
+               (_machInst.vfunct6 >= 0x28 && _machInst.vfunct6 <= 0x2f) ||
+               _machInst.vfunct6 == 0x38 || _machInst.vfunct6 >= 0x3c) ?
+                  VectorFloatMAOp :
+              _machInst.vectorFloatMAClass && __opClass == VectorFloatArithOp &&
+              _machInst.vfunct6 == 0x13 &&
+              (_machInst.vs1 == 4 || _machInst.vs1 == 5) ?
+                  VectorFloatConvertOp : __opClass, _microIdx)
     {}
 
     std::string generateDisassembly(
@@ -571,7 +632,7 @@ template<typename ElemType>
 class VMaskMergeMicroInst : public VectorArithMicroInst
 {
   private:
-    RegId srcRegIdxArr[NumVecInternalRegs];
+    RegId srcRegIdxArr[NumVecInternalRegs + 1];
     RegId destRegIdxArr[1];
 
   public:
@@ -594,6 +655,8 @@ class VMaskMergeMicroInst : public VectorArithMicroInst
         for (uint8_t i=0; i<_numSrcs; i++) {
             setSrcRegIdx(_numSrcRegs++, RegId(VecRegClass, VecTempReg0 + i));
         }
+        vlsrcIdx = _numSrcRegs;
+        setSrcRegIdx(_numSrcRegs++, VecRenamedVLReg);
     }
 
     Fault execute(ExecContext* xc, Trace::InstRecord* traceData)
@@ -610,7 +673,7 @@ class VMaskMergeMicroInst : public VectorArithMicroInst
 
         // cp the first result and tail
         memcpy(Vd, s, VLENB);
-        for (uint8_t i = 1; i < this->_numSrcRegs; i++) {
+        for (uint8_t i = 1; i < vlsrcIdx; i++) {
             xc->getRegOperand(this, i, &tmp_s);
             s = tmp_s.as<uint8_t>();
             if constexpr (elems_per_vreg < 8) {
@@ -627,7 +690,7 @@ class VMaskMergeMicroInst : public VectorArithMicroInst
         }
         // Fill mask destination tail bits with ones.
         // Mask-producing instructions always treat their tail as agnostic.
-        const uint64_t rVl = xc->readMiscReg(MISCREG_VL);
+        const uint64_t rVl = xc->getRegOperand(this, vlsrcIdx);
         const uint64_t vstart = xc->readMiscReg(MISCREG_VSTART);
 
         // If vstart >= vl, no destination elements, including tail

@@ -87,6 +87,12 @@ class ExecContext
     virtual void setRegOperand(const StaticInst *si, int idx, RegVal val) = 0;
     virtual void setRegOperand(const StaticInst *si, int idx,
             const void *val) = 0;
+    virtual bool isVectorOldVdEliminated() const { return false; }
+    virtual bool vectorVstartIsZero() const { return false; }
+
+    virtual void setVlSummaryResult(int idx, bool is_nonzero,
+            bool is_vlmax)
+    {}
 
     /**
      * @{

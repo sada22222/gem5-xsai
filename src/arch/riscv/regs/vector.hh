@@ -60,14 +60,17 @@ using VecPredRegContainer = VecPredReg::Container;
 
 const int NumVecStandardRegs = 32;
 const int NumVecInternalRegs = 8;
-const int NumVecRegs = NumVecStandardRegs + NumVecInternalRegs;
+const int NumVecScalarRegs = 2;
+const int VecScalarReg0 = NumVecStandardRegs + NumVecInternalRegs;
+const int NumVecRegs = VecScalarReg0 + NumVecScalarRegs;
 
 const std::vector<std::string> VecRegNames = {
     "v0",   "v1",   "v2",   "v3",   "v4",   "v5",   "v6",   "v7",
     "v8",   "v9",   "v10",  "v11",  "v12",  "v13",  "v14",  "v15",
     "v16",  "v17",  "v18",  "v19",  "v20",  "v21",  "v22",  "v23",
     "v24",  "v25",  "v26",  "v27",  "v28",  "v29",  "v30",  "v31",
-    "vtmp0", "vtmp1", "vtmp2", "vtmp3", "vtmp4", "vtmp5", "vtmp6", "vtmp7"
+    "vtmp0", "vtmp1", "vtmp2", "vtmp3", "vtmp4", "vtmp5", "vtmp6", "vtmp7",
+    "vscalar0", "vscalar1"
 };
 
 const int VecTempReg0 = NumVecStandardRegs;
@@ -76,7 +79,8 @@ static inline VecElemRegClassOps<RiscvISA::VecElem>
     vecRegElemClassOps(NumVecElemPerVecReg);
 static inline TypedRegClassOps<RiscvISA::VecRegContainer> vecRegClassOps;
 
-inline const auto VecCompressCntReg = RegId(VecRegClass, NumVecRegs - 1);
+inline const auto VecCompressCntReg =
+    RegId(VecRegClass, VecTempReg0 + NumVecInternalRegs - 1);
 
 inline const auto VecRenamedVLReg = RegId(RMiscRegClass, rmisc_reg::_VlIdx);
 inline const auto VecRenamedVTYPEReg = RegId(RMiscRegClass, rmisc_reg::_VtypeIdx);

@@ -62,14 +62,22 @@ class RiscvStaticInst : public StaticInst
     void
     advancePC(PCStateBase &pc) const override
     {
-        pc.as<PCState>().advance();
+        auto &riscv_pc = pc.as<PCState>();
+        if (isMicroop()) {
+            if (isLastMicroop())
+                riscv_pc.uEnd();
+            else
+                riscv_pc.uAdvance();
+        } else {
+            riscv_pc.advance();
+        }
     }
 
     void
     advancePC(ThreadContext *tc) const override
     {
         PCState pc = tc->pcState().as<PCState>();
-        pc.advance();
+        advancePC(pc);
         tc->pcState(pc);
     }
 
@@ -101,6 +109,20 @@ class RiscvStaticInst : public StaticInst
  */
 class RiscvMacroInst : public RiscvStaticInst
 {
+  public:
+    size_t numMicroops() const { return microops.size(); }
+
+    void
+    prependMicroops(const std::vector<StaticInstPtr> &prefix)
+    {
+        assert(!microops.empty());
+        if (prefix.empty())
+            return;
+        microops.front()->clearFlag(IsFirstMicroop);
+        microops.insert(microops.begin(), prefix.begin(), prefix.end());
+        microops.front()->setFirstMicroop();
+    }
+
   protected:
     std::vector<StaticInstPtr> microops;
 

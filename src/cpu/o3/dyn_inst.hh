@@ -307,6 +307,14 @@ class DynInst : public ExecContext, public RefCounted
 
     bool _hasProducerStorePC = false;
     Addr _producerStorePC = 0;
+    int _eliminatedOldVdSrc = -1;
+    bool _vectorVstartIsZero = false;
+    bool _vectorConfigOverlaps = false;
+    InstSeqNum _vectorVstartResetSeq = 0;
+    bool _hasVlSummaryResult = false;
+    int _vlSummaryDestIdx = -1;
+    bool _vlResultNonZero = false;
+    bool _vlResultVlmax = false;
 
 #if GEM5_ENABLE_MATRIX
     void initMatrixInstInfo();
@@ -459,6 +467,27 @@ class DynInst : public ExecContext, public RefCounted
         _producerStorePC = 0;
     }
 
+    void captureVectorVstart(bool is_zero)
+    { _vectorVstartIsZero = is_zero || _vectorVstartResetSeq != 0; }
+    void setVectorConfigOverlap() { _vectorConfigOverlaps = true; }
+    bool vectorConfigOverlaps() const { return _vectorConfigOverlaps; }
+    void
+    captureVectorVstartReset(InstSeqNum seq)
+    {
+        assert(seq != 0);
+        _vectorVstartResetSeq = seq;
+        _vectorVstartIsZero = true;
+    }
+    bool vectorVstartIsZero() const override { return _vectorVstartIsZero; }
+    void eliminateVectorOldVd(int src_idx) { _eliminatedOldVdSrc = src_idx; }
+    bool isVectorOldVdEliminated() const override
+    { return _eliminatedOldVdSrc >= 0; }
+
+    bool hasVlSummaryResult() const { return _hasVlSummaryResult; }
+    int vlSummaryDestIdx() const { return _vlSummaryDestIdx; }
+    bool vlResultNonZero() const { return _vlResultNonZero; }
+    bool vlResultVlmax() const { return _vlResultVlmax; }
+
     /** The thread this instruction is from. */
     ThreadID threadNumber = 0;
 
@@ -594,6 +623,14 @@ class DynInst : public ExecContext, public RefCounted
     InstructionQueue* instQueue = nullptr;
     int issueportid = -1;
     int iqtag = -1;
+    // Admission models the first VLSU entry, not subsequent native replays.
+    bool vectorUnitStrideLoadAdmitted = false;
+    // Set only at the actual first native take, never at initial reservation.
+    bool vectorVlsuFrontStarted = false;
+    uint64_t vectorVlsuFrontGeneration = 0;
+    unsigned vectorVlsuFrontLane = 0;
+    int vectorExecutionUnit = -1;
+    std::vector<Tick> vectorSourceForwardUntil;
 
     // Cached semantic latency for a dynamic floating-point divide.  The
     // value is computed after the renamed source operands are available and
@@ -1375,6 +1412,9 @@ class DynInst : public ExecContext, public RefCounted
     void setMshrArbFailReplay() { setReplay(LdStReplayType::MshrArbFailReplay); }
     bool needMshrArbFailReplay() const { return getReplayType() == LdStReplayType::MshrArbFailReplay; }
 
+    void setLoadLinkedDrainReplay() { setReplay(LdStReplayType::LoadLinkedDrainReplay); }
+    bool needLoadLinkedDrainReplay() const { return getReplayType() == LdStReplayType::LoadLinkedDrainReplay; }
+
     void setRARReplay() { setReplay(LdStReplayType::RARReplay); }
     bool needRARReplay() const { return getReplayType() == LdStReplayType::RARReplay; }
 
@@ -1668,6 +1708,10 @@ class DynInst : public ExecContext, public RefCounted
     RegVal
     readMiscReg(int misc_reg) override
     {
+        if (misc_reg == RiscvISA::MISCREG_VSTART &&
+            _vectorVstartResetSeq != 0) {
+            return 0;
+        }
         return cpu->readMiscReg(misc_reg, threadNumber);
     }
 
@@ -1710,7 +1754,7 @@ class DynInst : public ExecContext, public RefCounted
     {
         const RegId& reg = si->srcRegIdx(idx);
         assert(reg.is(MiscRegClass));
-        return cpu->readMiscReg(reg.index(), threadNumber);
+        return readMiscReg(reg.index());
     }
 
     /** Sets a misc. register, including any side-effects the write
@@ -1805,6 +1849,11 @@ class DynInst : public ExecContext, public RefCounted
     getRegOperand(const StaticInst *si, int idx) override
     {
         const VirtRegId reg = extRenamedSrcIdx(idx);
+        if (si->isPreparedScalarSource(idx)) {
+            TheISA::VecRegContainer value;
+            cpu->getReg(reg.PhyReg(), &value);
+            return value.as<RegVal>()[0];
+        }
         return cpu->getReg(reg);
     }
 
@@ -1812,8 +1861,11 @@ class DynInst : public ExecContext, public RefCounted
     getRegOperand(const StaticInst *si, int idx, void *val) override
     {
         const VirtRegId reg = extRenamedSrcIdx(idx);
-        if (reg.PhyReg()->is(InvalidRegClass))
+        if (reg.PhyReg()->is(InvalidRegClass)) {
+            panic_if(idx == _eliminatedOldVdSrc,
+                     "Execution read an eliminated old_vd source");
             return;
+        }
         cpu->getReg(reg.PhyReg(), val);
     }
 
@@ -1846,6 +1898,15 @@ class DynInst : public ExecContext, public RefCounted
         //TODO setResult
     }
 
+    void
+    setVlSummaryResult(int idx, bool is_nonzero, bool is_vlmax) override
+    {
+        _hasVlSummaryResult = true;
+        _vlSummaryDestIdx = idx;
+        _vlResultNonZero = is_nonzero;
+        _vlResultVlmax = is_vlmax;
+    }
+
     void printDisassemblyAndResult(const std::string &site) const;
 
     std::string genDisassembly() const
@@ -1857,7 +1918,8 @@ class DynInst : public ExecContext, public RefCounted
         if (instResult.size() > 0) {
             str += csprintf(", res: %#lx", instResult.front().as<uint64_t>());
         }
-        else if (numDestRegs() > 0 && isVector()) {
+        else if (numDestRegs() > 0 && isVector() &&
+                 destRegIdx(0).is(VecRegClass)) {
             uint64_t val[RiscvISA::NumVecElemPerVecReg];
             cpu->getArchReg(destRegIdx(0), val, threadNumber);
             std::string s_val;

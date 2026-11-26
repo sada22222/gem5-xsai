@@ -24,8 +24,20 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from m5.objects.InstDecoder import InstDecoder
+from m5.params import Param
 
 class RiscvDecoder(InstDecoder):
     type = 'RiscvDecoder'
     cxx_class = 'gem5::RiscvISA::Decoder'
     cxx_header = "arch/riscv/decoder.hh"
+
+    vectorReductionTree = Param.Bool(False, "Use explicit FP reduction stages")
+    vectorReductionOldVdControl = Param.Bool(False,
+        "Retain target-RTL old-vd control edges on intermediate reduction stages")
+    vectorFloatMAClass = Param.Bool(False, "Separate vector FP multiply/FMA class")
+    vlenbReadOverlap = Param.Bool(False,
+        "Allow pure read-only vlenb accesses to use normal integer execution")
+    vectorScalarHelpers = Param.Bool(False,
+        "Prepare every vector Int/FP source with an explicit i2v/f2v micro-op")
+    vectorKeepVlVf = Param.Bool(False,
+        "Route immediate-vtype keep-VL VSETVLI through vector execution")

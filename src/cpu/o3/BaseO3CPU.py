@@ -201,12 +201,78 @@ class BaseO3CPU(BaseCPU):
             "Enable matrix backend timing, AMU shadow admission, and toAMU proxy")
         enableMatrixMemPort = Param.Bool(
             False, "Expose and connect the matrix memory timing port")
+        matrixRmwAcquire = Param.Bool(
+            False, "Prepare C reads for write permission at the shared L2")
         matrixCZeroLoadLatency = Param.Unsigned(
             256, "CUTE C zero-load CML occupancy cycles")
 
     wbWidth = Param.Unsigned(20, "Writeback width")
+    loadLinkedCacheAccess = Param.Bool(False,
+        "Require load-linked requests to install a real cache reservation")
+    dataFenceSquashAfter = Param.Bool(False,
+        "Squash younger instructions after architectural data-fence retirement")
+    enableVectorVlsuFrontend = Param.Bool(False,
+        "Enable shared first-admission VLSU lanes and bounded split staging")
+    vectorVlsuIssueWidth = Param.Unsigned(2,
+        "Shared first vector memory admissions per cycle across load and store")
+    vectorVlsuLoadEntries = Param.Unsigned(8,
+        "Load split slots including scheduling flight, shared across all IQs")
+    vectorVlsuStoreEntries = Param.Unsigned(8,
+        "Store split slots including scheduling flight, shared across all IQs")
+    vectorVlsuOldestReserve = Param.Unsigned(1,
+        "Split slots retained inside each side for actual thread LSQ heads")
+    vectorVlsuSplitLatency = Param.Cycles(3,
+        "Nominal first arrival to native memory start, paid once before replay")
+    vectorVlsuLoadLowWatermark = Param.Unsigned(6,
+        "Block new non-head loads when total free merge slots <= this value")
     vectorMemCompletionDelay = Param.Cycles(0,
         "Extra delay from vector memory completion to IEW writeback")
+    vectorMergeBufferEntries = Param.Unsigned(0,
+        "Vector memory merge entries per load/store pool; zero disables")
+    vectorMergeBufferOldestReserve = Param.Unsigned(1,
+        "Entries per merge pool retained for actual thread LSQ heads; "
+        "must be 1..entries when enabled, ignored when entries is zero")
+    vectorMergeBufferDelay = Param.Cycles(3,
+        "Native vector completion to merge-result delay")
+    vectorMergeBufferWidth = Param.Unsigned(2,
+        "Merge results released per cycle per load/store pool")
+    vectorAddressPrepareDelay = Param.Cycles(0,
+        "Fixed preparation delay for vector memory instructions with an integer source")
+    vectorLoadIssueDelay = Param.Cycles(0,
+        "Extra first-ready to issue-eligible delay for vector loads")
+    vectorStoreIssueDelay = Param.Cycles(0,
+        "Extra first-ready to issue-eligible delay for vector stores")
+    vectorScalarPrepareDelay = Param.Cycles(0,
+        "Fixed preparation delay for vector arithmetic micro-ops with a scalar FP source")
+    enableVectorRfSharing = Param.Bool(False,
+        "Arbitrate vector sources by selected target execution-unit slots")
+    enableVectorVlSharing = Param.Bool(False,
+        "Arbitrate VL reads on the shared vector execution read groups")
+    enableVectorWbSharing = Param.Bool(False,
+        "Share target vector writeback ports and certain result slots")
+    vectorVlsuOperandStages = Param.Cycles(0,
+        "First vector memory operand and OG2 flight before split staging")
+    enableVectorFixedFuSharing = Param.Bool(False,
+        "Share fixed vector FU launch capability across native equal-stage vector IQs")
+    enableVectorSemanticTiming = Param.Bool(False,
+        "Select vector FU latency by XSAI integer/FP instruction semantics")
+    vectorDivideUnits = Param.Unsigned(1,
+        "Shared non-pipelined vector integer/FP divide/sqrt execution units")
+    vectorDivideInputEntries = Param.Unsigned(1,
+        "Input holding entries per shared vector divider; target supports 0 or 1")
+    vectorArithCompletionDelay = Param.Cycles(0,
+        "Extra delay from vector arithmetic completion to IEW writeback")
+    vectorMemResultToWritebackDelay = Param.Cycles(0,
+        "Vector memory result/bypass-ready to writeback-eligible delay")
+    vectorArithResultToWritebackDelay = Param.Cycles(0,
+        "Vector arithmetic result/bypass-ready to writeback-eligible delay")
+    vectorUnitStrideLoadResponseDelay = Param.Cycles(0,
+        "Extra successful unit-stride vector load response to result-ready delay")
+    vectorUnitStrideLoadIssueWidth = Param.Unsigned(0,
+        "Shared unit-stride vector load admissions per cycle; zero is unlimited")
+    enableVectorConfigOverlap = Param.Bool(False,
+        "Allow legal immediate-VTYPE configurations to overlap using renamed "
+        "VL/VTYPE and a squashable logical vstart reset")
 
     iewToCommitDelay = Param.Cycles(1, "Issue/Execute/Writeback to commit "
                "delay")
@@ -473,6 +539,14 @@ class BaseO3CPU(BaseCPU):
     enableMoveElimination = Param.Bool(True, "Enable register move elimination")
     enableConstantFolding = Param.Bool(False, "Enable Constant Folding (add-immediate elimination)")
     enableMovImmElimination = Param.Bool(False, "Enable MOVI elimination")
+
+    # Opt in while the implementation covers whole destination slices only.
+    enableVectorOldVdElim = Param.Bool(False, "Eliminate redundant vector old_vd dependencies")
+    vectorOldVdElimMode = Param.String(
+        "all", "Elimination scope: all, load-dispatch-only (load only at "
+        "IQ admission; other instructions retain early/late elimination), "
+        "rename-only, iq-late-only, "
+        "arithmetic-only (integer and floating point), unit-stride-load-only")
 
     # Trace mode parameters for trace-driven simulation
     enableTraceMode = Param.Bool(False, "Enable trace-driven simulation mode")

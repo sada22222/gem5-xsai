@@ -62,6 +62,15 @@ class Scoreboard
      *  are ready. */
     std::vector<bool> regScoreBoard;
 
+    /** Whether the VL summary for a physical register is valid. */
+    std::vector<bool> vlSummaryKnown;
+
+    /** Whether the VL summary indicates a non-zero VL. */
+    std::vector<bool> vlSummaryNonZero;
+
+    /** Whether the VL summary indicates VL == VLMAX. */
+    std::vector<bool> vlSummaryIsVlmax;
+
     /** The number of actual physical registers */
     GEM5_CLASS_VAR_USED unsigned numPhysRegs;
 
@@ -123,6 +132,62 @@ class Scoreboard
         assert(phys_reg->flatIndex() < numPhysRegs);
 
         regScoreBoard[phys_reg->flatIndex()] = false;
+    }
+
+    void
+    setVlSummary(PhysRegIdPtr phys_reg, bool is_nonzero, bool is_vlmax)
+    {
+        if (phys_reg->isFixedMapping()) {
+            return;
+        }
+
+        assert(phys_reg->flatIndex() < numPhysRegs);
+
+        const auto flat_idx = phys_reg->flatIndex();
+        vlSummaryKnown[flat_idx] = true;
+        vlSummaryNonZero[flat_idx] = is_nonzero;
+        vlSummaryIsVlmax[flat_idx] = is_vlmax;
+    }
+
+    void
+    clearVlSummary(PhysRegIdPtr phys_reg)
+    {
+        if (phys_reg->isFixedMapping()) {
+            return;
+        }
+
+        assert(phys_reg->flatIndex() < numPhysRegs);
+
+        const auto flat_idx = phys_reg->flatIndex();
+        vlSummaryKnown[flat_idx] = false;
+        vlSummaryNonZero[flat_idx] = false;
+        vlSummaryIsVlmax[flat_idx] = false;
+    }
+
+    bool
+    hasVlSummary(PhysRegIdPtr phys_reg) const
+    {
+        if (phys_reg->isFixedMapping()) {
+            return false;
+        }
+
+        assert(phys_reg->flatIndex() < numPhysRegs);
+
+        return vlSummaryKnown[phys_reg->flatIndex()];
+    }
+
+    bool
+    vlIsNonZero(PhysRegIdPtr phys_reg) const
+    {
+        assert(hasVlSummary(phys_reg));
+        return vlSummaryNonZero[phys_reg->flatIndex()];
+    }
+
+    bool
+    vlIsVlmax(PhysRegIdPtr phys_reg) const
+    {
+        assert(hasVlSummary(phys_reg));
+        return vlSummaryIsVlmax[phys_reg->flatIndex()];
     }
 
 };

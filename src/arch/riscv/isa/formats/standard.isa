@@ -340,6 +340,8 @@ def template CSRConstructor {{
             flags[IsSerializeBefore] = policy == Ordering::WaitForOlder;
             flags[IsSerializeAfter] = false;
             flags[IsNonSpeculative] = false;
+            if (csr == CSR_VLENB)
+                resetOpClass(IntAluOp);
         }
     }
 }};
@@ -493,6 +495,14 @@ def template CSRExecute {{
           }
           default:
             break;
+        }
+
+        // Read-only CSR legality depends on encoded write intent, even
+        // when the requested value would leave the CSR unchanged.
+        if (csr == CSR_VLENB &&
+            !isReadOnlyVlenbAccess(machInst.instBits)) {
+            return std::make_shared<IllegalInstFault>(
+                "VLENB is read-only\n", machInst);
         }
 
         RegIndex effectiveMiscReg = midx;

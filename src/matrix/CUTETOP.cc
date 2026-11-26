@@ -498,6 +498,10 @@ DetailedCuteBackend::issueLocalMmuTimingRequest()
 
         request.tid = task.entry.request.tid;
         const auto &desc = task.entry.request.lsu;
+        const bool is_matrix_c_read = task.entry.isLoad && desc.isAcc;
+        request.matrixKey = matrixL2KeyBits(
+            is_matrix_c_read ? MatrixL2Key::MatrixModify :
+            MatrixL2Key::Matrix);
         if (task.entry.isLoad) {
             initializeTimingLoadBuffer(task);
             if (issued.request.beatIndex >=

@@ -178,7 +178,6 @@ def run(args):
             str(case_dir / "m5out"),
             str(REPO / "configs/example/kmhv2_matrix.py"),
             "--matrix",
-            "--classic-l2",
             "--enable-difftest",
             "--raw-cpt",
             "--maxinsts=0",
