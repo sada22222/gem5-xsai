@@ -3,7 +3,7 @@
 import sys
 
 from m5.objects import Root, XSDRRIPRP
-from m5.util import addToPath
+from m5.util import addToPath, fatal
 
 addToPath('../')
 addToPath('../../')
@@ -79,8 +79,11 @@ if __name__ == '__m5_main__':
     # The standalone fixed-delay experiment historically uses legacy resources.
     preset = args.matrix_rtl_preset or (
         'legacy' if args.matrix_vector_fixed_timing else 'xsai')
+    if preset == 'xsai-vector-banks' and args.matrix_vector_fixed_timing:
+        fatal("xsai-vector-banks uses the semantic vector timing model")
+    xsai = preset in ('xsai', 'xsai-vector-banks')
     for cpu in test_sys.cpu:
-        if preset == 'xsai':
+        if xsai:
             configure_xsai_matrix_cpu(cpu)
         else:
             cpu.scheduler = MatrixKMHV3VectorScheduler()
@@ -89,7 +92,7 @@ if __name__ == '__m5_main__':
 
         if args.matrix_vector_fixed_timing:
             configure_matrix_vector_fixed_timing(cpu)
-        elif preset == 'xsai':
+        elif xsai:
             configure_xsai_timing(cpu)
 
     # Retention filters victim candidates; use one compatible policy for

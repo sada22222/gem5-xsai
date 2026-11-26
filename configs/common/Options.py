@@ -261,7 +261,7 @@ def addCommonOptions(parser, configure_xiangshan=False):
     parser.add_argument('--matrix-vector-fixed-timing', action='store_true',
                         help='Apply configurable fixed vector preparation, '
                              'issue and completion delays in KMHV2 Matrix')
-    parser.add_argument('--matrix-rtl-preset', choices=['legacy', 'xsai'],
+    parser.add_argument('--matrix-rtl-preset', choices=['legacy', 'xsai', 'xsai-vector-banks'],
                         help='KMHV2 Matrix CPU preset (default: xsai, or '
                              'legacy with --matrix-vector-fixed-timing)')
 
