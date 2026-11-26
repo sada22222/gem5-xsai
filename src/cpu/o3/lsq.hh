@@ -1539,6 +1539,9 @@ class LSQ
     const unsigned numBank;
     bool dcacheWriteStall = false;
     const uint32_t sbufferEvictThreshold;
+    bool forceStoreEviction = false;
+    bool bankEvictionNext = false;
+    bool bankEvictionReady = false;
     const uint32_t sbufferEntries;
     const bool sbufferReleaseOnMiss;
     const uint64_t storeBufferInactiveThreshold;

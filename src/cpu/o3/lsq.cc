@@ -1844,6 +1844,26 @@ void
 LSQ::storeBufferWriteback()
 {
     bool can_evict = true;
+    const bool banked = storeBuffer.usesBankedEnqueue();
+    // ForceWrite lowers the SBuffer eviction threshold while SQ pressure
+    // persists. RTL registers both the threshold test and replace state.
+    const bool bank_replace = bankEvictionReady || bankEvictionNext;
+    if (banked) {
+        const unsigned threshold = forceStoreEviction ?
+            std::max(1, static_cast<int>(sbufferEvictThreshold) - 4) :
+            sbufferEvictThreshold;
+        const unsigned active = storeBuffer.unsentSize();
+        bankEvictionReady = bankEvictionNext;
+        bankEvictionNext = active >= threshold ||
+            active + 1 >= sbufferEntries || storeBuffer.full();
+        const int used = numStores();
+        const int upper = std::max(1, static_cast<int>(physicalSQEntries) - 4);
+        DPRINTF(StoreBuffer, "SQ occupancy=%d forceWrite=%d activeLines=%u "
+                "validLines=%llu replace=%d\n", used, forceStoreEviction,
+                active, storeBuffer.size(), bank_replace);
+        forceStoreEviction = used >= upper ||
+            (forceStoreEviction && used >= std::max(1, upper - 5));
+    }
 
     // write request will stall one cycle
     // so 2 cycle send one write request
@@ -1882,7 +1902,14 @@ LSQ::storeBufferWriteback()
             }
         }
 
-        if (enableSpMT) {
+        if (banked && !entry && bank_replace) {
+            cause = StoreBufferEvictCause::Full;
+        } else if (banked && !entry) {
+            if (getStoreBufferInactiveCycles() > getStoreBufferInactiveThreshold())
+                cause = StoreBufferEvictCause::Timeout;
+            else
+                incStoreBufferInactiveCycles();
+        } else if (enableSpMT) {
 
             size_t start_idx = 0;
             if (nextStoreBufferEvictTid != InvalidThreadID) {
@@ -1933,7 +1960,7 @@ LSQ::storeBufferWriteback()
 
         if (cause) {
             if (!entry) {
-                if (enableSpMT) {
+                if (enableSpMT && !banked) {
                     bool eligible_tids[MaxThreads] = {false};
                     eligible_tids[trigger_tid] = true;
                     entry = storeBuffer.getEvict(eligible_tids, nullptr,
@@ -1945,7 +1972,7 @@ LSQ::storeBufferWriteback()
             if (!entry) {
                 return;
             }
-            if (enableSpMT) {
+            if (enableSpMT && !banked) {
                 // Advance the round-robin scan start so the next cycle starts
                 // from the thread after the one that just triggered.
                 nextStoreBufferEvictTid =
