@@ -1112,9 +1112,11 @@ MatrixMemPort::recvTimingResp(PacketPtr pkt)
         return true;
     }
 
-    panic_if(!state->access ||
-             pkt->cmd != (state->request.isStore ?
-                          MemCmd::WriteResp : MemCmd::ReadResp),
+    const bool valid_response = state->request.isStore ?
+        pkt->cmd == MemCmd::WriteResp :
+        (pkt->cmd == MemCmd::ReadResp ||
+         pkt->cmd == MemCmd::ReadRespWithInvalidate);
+    panic_if(!state->access || !valid_response,
              "Matrix memory received unexpected response command %s",
              pkt->cmd.toString());
     const bool has_data = pkt->hasData() && pkt->getSize() != 0;
