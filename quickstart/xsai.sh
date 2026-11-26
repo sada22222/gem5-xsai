@@ -18,7 +18,7 @@ case "${1:-}" in
         diff_args=(--enable-difftest "--difftest-ref-so=$root/quickstart/matrix-reference.so")
         ;;
     *)
-        echo "Usage: $0 {build|run|difftest} [raw-image.bin]" >&2
+        echo "Usage: $0 {build|run|difftest} [raw-image.bin [config options...]]" >&2
         exit 2
         ;;
 esac
@@ -31,4 +31,5 @@ exec "$root/build/RISCV_MATRIX/gem5.opt" --listener-mode=off --outdir="$out" \
     "$root/quickstart/run.py" --raw-cpt "--generic-rv-cpt=$image" \
     "${diff_args[@]}" --enable-riscv-vector --warmup-insts-no-switch=0 \
     --cpu-clock=3GHz --mem-size=512MB --mem-type=DRAMsim3 \
-    "--dramsim3-ini=$root/quickstart/XiangShan.ini" --l2_size=2MB --l2_slices=8
+    "--dramsim3-ini=$root/quickstart/XiangShan.ini" --l2_size=2MB --l2_slices=8 \
+    "${@:3}"
