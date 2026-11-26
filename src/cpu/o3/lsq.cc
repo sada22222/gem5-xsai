@@ -1000,6 +1000,10 @@ LSQ::tick()
     std::list<ThreadID>::iterator end = activeThreads->end();
     while (threads != end) {
         ThreadID tid = *threads++;
+        if (storeBuffer.usesBankedEnqueue()) {
+            thread[tid].updateStoreDispatchCredits(
+                logicalFreeStoreEntries(tid), logicalMaxStoreEntries(tid));
+        }
         const bool thread_lq_full =
             logicalFreeLoadEntries(tid) < enqueueWidth;
         const bool thread_sq_full =
@@ -1593,7 +1597,9 @@ bool
 LSQ::canInsertStore(const DynInstPtr &inst) const
 {
     const ThreadID tid = inst->threadNumber;
-    return logicalFreeStoreEntries(tid) >= thread[tid].storeFlowSlots(inst);
+    const unsigned slots = thread[tid].storeFlowSlots(inst);
+    return logicalFreeStoreEntries(tid) >= slots &&
+           thread[tid].canAcceptStoreFlows(slots);
 }
 
 void

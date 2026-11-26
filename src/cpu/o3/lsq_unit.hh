@@ -441,6 +441,8 @@ class LSQUnit
     /** Returns the number of free SQ entries. */
     unsigned numFreeStoreEntries() const;
     unsigned storeFlowSlots(const DynInstPtr &inst) const;
+    void updateStoreDispatchCredits(unsigned free, unsigned capacity);
+    bool canAcceptStoreFlows(unsigned slots) const;
 
     /** Returns the number of Poped LQ entries in LAST CLOCK. */
     unsigned getAndResetLastClockLQPopEntries();
@@ -766,6 +768,12 @@ class LSQUnit
     bool countVectorStoreFlows = false;
     uint64_t firstStoreFlow = 0;
     uint64_t nextStoreFlow = 0;
+    // The two previous SQ head positions exclude recently freed flows from
+    // the registered free count visible to dispatch.
+    uint64_t previousFlowHead = 0;
+    uint64_t returnedFlowHead = 0;
+    unsigned storeDispatchCredits = 0;
+    bool storeDispatchOpen = true;
 
     /** Number of maximum physical SQ entries that can hold address/data. */
     const unsigned physicalSQEntries;

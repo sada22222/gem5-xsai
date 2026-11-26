@@ -567,6 +567,9 @@ LSQUnit::resetState()
     storesToWB = 0;
     assert(storeQueue.empty() && firstStoreFlow == nextStoreFlow);
     firstStoreFlow = nextStoreFlow = 0;
+    returnedFlowHead = previousFlowHead = 0;
+    storeDispatchCredits = storeQueue.capacity();
+    storeDispatchOpen = true;
 
     // hardware transactional memory
     // nesting depth
@@ -883,11 +886,41 @@ LSQUnit::storeFlowSlots(const DynInstPtr &inst) const
 }
 
 void
+LSQUnit::updateStoreDispatchCredits(unsigned free, unsigned capacity)
+{
+    if (!countVectorStoreFlows)
+        return;
+    // XSAI registers canAccept after reserving a four-entry store dispatch
+    // group. Individual lanes also check the free count for their prefix.
+    storeDispatchOpen = storeDispatchCredits >= std::min(4U, capacity);
+    const uint64_t unreported = firstStoreFlow - returnedFlowHead;
+    storeDispatchCredits = free > unreported ? free - unreported : 0;
+    returnedFlowHead = previousFlowHead;
+    previousFlowHead = firstStoreFlow;
+    DPRINTF(LSQUnit, "SQ dispatch free=%u credits=%u open=%d occupied=%d\n",
+            free, storeDispatchCredits, storeDispatchOpen, numStores());
+}
+
+bool
+LSQUnit::canAcceptStoreFlows(unsigned slots) const
+{
+    if (!countVectorStoreFlows)
+        return true;
+    // On a minimal queue a single uop can occupy the entire allocation.
+    return storeDispatchOpen && (storeDispatchCredits > slots ||
+        (storeDispatchCredits == slots && storeQueue.empty()));
+}
+
+void
 LSQUnit::insertStore(const DynInstPtr& store_inst)
 {
     // Make sure it is not full before inserting an instruction.
     const unsigned slots = storeFlowSlots(store_inst);
     assert(numFreeStoreEntries() >= slots);
+    if (countVectorStoreFlows) {
+        assert(storeDispatchCredits >= slots);
+        storeDispatchCredits -= slots;
+    }
 
     DPRINTF(LSQUnit, "Inserting store PC %s, idx:%i [sn:%lli]\n",
             store_inst->pcState(), storeQueue.tail(), store_inst->seqNum);
