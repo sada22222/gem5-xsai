@@ -23,6 +23,7 @@ def configure_xsai_timing(cpu):
     """Apply the execution and memory timing used for xsai-blas."""
     cpu.loadLinkedCacheAccess = True
     cpu.dataFenceSquashAfter = True
+    cpu.scheduler.enableIntDivInputBuffer = True
 
     # Check a unit-stride load's old vd once, when the DQ hands it to the IQ.
     cpu.enableVectorConfigOverlap = True

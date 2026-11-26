@@ -773,7 +773,9 @@ IssueQue::addToFu(const DynInstPtr& inst)
     if (hasInstsCounter()) {
         decInIQInstsCounter(inst->threadNumber);
     }
-    scheduler->addToFU(inst);
+    if (!buffersIntDiv(inst)) {
+        scheduler->addToFU(inst);
+    }
 }
 
 bool
@@ -1166,6 +1168,9 @@ IssueQue::issueToFu()
             (inst->isLoad() && (issuedLoad >= numLoadPipe)) ||
             (inst->isStore() && (issuedStore >= numStorePipe)) || blockLoad;
         if (issueOccupied) {
+            if (buffersIntDiv(inst)) {
+                releaseNonPipelinedPort(inst);
+            }
             scheduler->releaseFixedVectorFu(inst);
             scheduler->cancelVectorDatapath(inst);
             if (scheduler->enableFpSpecWakeup &&
@@ -1196,6 +1201,18 @@ IssueQue::issueToFu()
         addToFu(inst);
         cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtIssueReadReg);
         issued++;
+    }
+
+    // Bypass has already released this cycle's result. Forward a waiting
+    // input to the next FU edge without traversing the issue pipeline again.
+    for (auto& divider : intDivPorts) {
+        const auto& input = divider.input;
+        if (input && input->isIssued() && !input->isSquashed() &&
+            !input->canceled() && !divider.executing) {
+            divider.executing = input->seqNum;
+            scheduler->addToFU(input);
+            divider.input = nullptr;
+        }
     }
 
     if (issued > 0) {
@@ -1556,6 +1573,24 @@ IssueQue::addIfReady(const DynInstPtr& inst)
 }
 
 void
+IssueQue::releaseNonPipelinedPort(const DynInstPtr& inst)
+{
+    if (!buffersIntDiv(inst)) {
+        portBusy.at(inst->issueportid) = 0;
+        return;
+    }
+    // A squashed divide can still receive its scheduled completion after
+    // a different instruction has acquired the same input or execution unit.
+    auto& divider = intDivPorts.at(inst->issueportid);
+    if (divider.input == inst) {
+        divider.input = nullptr;
+    }
+    if (divider.executing == inst->seqNum) {
+        divider.executing = 0;
+    }
+}
+
+void
 IssueQue::cancel(const DynInstPtr& inst)
 {
     // before issued
@@ -1569,7 +1604,7 @@ IssueQue::cancel(const DynInstPtr& inst)
     scheduler->releaseFixedVectorFu(inst);
     if (inst->isScheduled() && !opPipelined[inst->opClass()]) {
         inst->clearScheduled();
-        portBusy[inst->issueportid] = 0;
+        releaseNonPipelinedPort(inst);
     }
 
     iqstats->canceledInst++;
@@ -1608,7 +1643,12 @@ IssueQue::selectInst()
 
             uint32_t lat = scheduler->getOutputDistance(inst);
             uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
-            if (!(portBusy[pi] & busy_bit)) {
+            // A divide may use the input while its predecessor executes.
+            // Other functions on this port retain their existing exclusion.
+            const bool dividerBusy = !intDivPorts.empty() &&
+                (intDivPorts[pi].input ||
+                 (intDivPorts[pi].executing && inst->opClass() != IntDivOp));
+            if (!dividerBusy && !(portBusy[pi] & busy_bit)) {
                 DPRINTF(Schedule, "[sn %ld] was selected\n", inst->seqNum);
                 // get regfile write port
 #if GEM5_ENABLE_MATRIX
@@ -1748,7 +1788,10 @@ IssueQue::scheduleInst()
             toIssue->push(inst);
             inst->issueportid = pi;
 
-            if (!opPipelined[inst->opClass()]) {
+            if (buffersIntDiv(inst)) {
+                assert(!intDivPorts[pi].input);
+                intDivPorts[pi].input = inst;
+            } else if (!opPipelined[inst->opClass()]) {
                 portBusy[pi] = -1ll;
             } else if (!scheduler->isSemanticVectorDivide(inst) &&
                        scheduler->getOutputDistance(inst) > 1 &&
@@ -1970,7 +2013,7 @@ IssueQue::doSquash(SquashInfo squashInfo)
                 (*it)->setIssued();
             }
             if ((*it)->isScheduled() && (*it)->issueportid >= 0 && !opPipelined[(*it)->opClass()]) {
-                portBusy.at((*it)->issueportid) = 0;
+                releaseNonPipelinedPort(*it);
             }
 
             (*it)->setSquashedInIQ();
@@ -2233,6 +2276,11 @@ Scheduler::Scheduler(const SchedulerParams& params)
         issueQues[i]->setIQID(i);
         issueQues[i]->scheduler = this;
         combinedFus += issueQues[i]->outports;
+        if (params.enableIntDivInputBuffer &&
+            issueQues[i]->readyQclassify[IntDivOp] &&
+            !issueQues[i]->opPipelined[IntDivOp]) {
+            issueQues[i]->intDivPorts.resize(issueQues[i]->outports);
+        }
 
         unsigned iq_load_ports = 0;
         unsigned iq_store_ports = 0;
@@ -3298,6 +3346,11 @@ Scheduler::getInstToFU()
         if (!selected) break;
         const auto &ret = selected->inst;
         if (!fpAttemptCurrent(ret, selected->attempt)) continue;
+        if ((ret->isSquashed() || ret->canceled()) && ret->issueportid >= 0 &&
+            ret->issueQue->buffersIntDiv(ret)) {
+            ret->issueQue->releaseNonPipelinedPort(ret);
+            continue;
+        }
         if (vectorFixedFuMask(fixedVectorTimingFU(ret))) {
             if (ret->isSquashed() || ret->canceled()) {
                 releaseFixedVectorFu(ret);
@@ -3581,7 +3634,7 @@ Scheduler::bypassWriteback(const DynInstPtr& inst)
 {
     releaseVectorDivide(inst, true);
     if (!opPipelined[inst->opClass()] && inst->issueportid >= 0) {
-        inst->issueQue->portBusy[inst->issueportid] = 0;
+        inst->issueQue->releaseNonPipelinedPort(inst);
     }
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtBypassVal);
     DPRINTF(Schedule, "[sn:%llu] bypass write\n", inst->seqNum);

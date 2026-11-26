@@ -194,6 +194,18 @@ class IssueQue : public SimObject
 
     std::vector<int64_t> portBusy;
 
+    struct IntDivPort
+    {
+        DynInstPtr input; // Reserved at grant, ready after register read.
+        InstSeqNum executing = 0;
+    };
+    std::vector<IntDivPort> intDivPorts;
+    bool buffersIntDiv(const DynInstPtr& inst) const
+    {
+        return inst->opClass() == IntDivOp && !intDivPorts.empty();
+    }
+    void releaseNonPipelinedPort(const DynInstPtr& inst);
+
     // TX dynamic port optimization control
     bool enableMainRdpOpt = false;
 
@@ -336,8 +348,6 @@ class IssueQue : public SimObject
     bool issueHasOlderInsts(const DynInstPtr& replay_inst) const;
 
   public:
-    inline void clearBusy(uint32_t pi) { portBusy.at(pi) = 0; }
-
     IssueQue(const IssueQueParams& params);
     void setIQID(int id) { IQID = id; }
     void setCPU(CPU* cpu);
