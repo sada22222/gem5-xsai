@@ -187,8 +187,8 @@ def configure_xsai_matrix_cpu(cpu, *, vector_banks=False):
     cpu.commitWidth = 8
     cpu.numROBEntries = 160
     cpu.enableDispatchStage = True
-    cpu.numDQEntries = [32, 16, 16]
-    cpu.dispWidth = [8, 6, 6]
+    cpu.numDQEntries = [int(cpu.renameWidth)] if vector_banks else [32, 16, 16]
+    cpu.dispWidth = [int(cpu.renameWidth)] if vector_banks else [8, 6, 6]
     cpu.numPhysIntRegs = 224
     cpu.numPhysFloatRegs = 192
     cpu.numPhysVecRegs = 128
@@ -242,9 +242,10 @@ def configure_xsai_matrix_cpu(cpu, *, vector_banks=False):
         decoder.vectorFloatMAClass = False
     topology = ("vecIQ=16/16/10 vectorPorts=2/2/1" if vector_banks else
                 "vecIQ=16/16/16/16 vectorPorts=1/1/1/1")
+    dispatch = "shared rename group" if vector_banks else "DQ=32/16/16"
     print("XSAI Matrix CPU preset: "
           f"vecPreg=128 {topology} "
-          "vectorWakeup=WB; dispatchStage=on DQ=32/16/16 "
+          f"vectorWakeup=WB; dispatchStage=on {dispatch} "
           "matrixIQ=24/16/16/16 MatrixRF=XSAI-declared")
 
 
