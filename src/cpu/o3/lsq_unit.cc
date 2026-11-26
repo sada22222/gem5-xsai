@@ -2750,6 +2750,8 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
     }
 }
 
+bool diagnosticMergeAtSelection(LSQ::StoreBufferEntry *entry);
+
 bool
 LSQUnit::insertStoreBuffer(Addr vaddr, Addr paddr, uint8_t* datas,
                            uint64_t size, const std::vector<bool>& mask,
@@ -2766,7 +2768,19 @@ LSQUnit::insertStoreBuffer(Addr vaddr, Addr paddr, uint8_t* datas,
     auto entry = storeBuffer.get(lsqID, blockPaddr);
 
     if (entry) {
-        if (entry->evictionInProgress()) {
+        // The packet is not visible to L1 until S1. Under the single-core
+        // diagnostic, accept the input on the clock where S0 selected it.
+        if (diagnosticMergeAtSelection(entry)) {
+            assert(entry->request && !entry->sending && !entry->inDcacheMainPipe);
+            ++stats.sbufferMerge;
+            entry->merge(offset, datas, size, mask);
+            entry->seqNum = std::max(entry->seqNum, store_seq);
+            auto packet = entry->request->mainPacket();
+            assert(packet->req == entry->request->mainReq());
+            packet->req->setByteEnable(entry->validMask);
+            DPRINTF(StoreBuffer, "Merge on selection entry[%#x] for addr %#x\n",
+                    blockPaddr, paddr);
+        } else if (entry->evictionInProgress()) {
             if (entry->vice) {
                 // merge into vice
                 stats.sbufferMerge++;

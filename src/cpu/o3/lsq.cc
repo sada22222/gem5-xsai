@@ -983,6 +983,15 @@ LSQ::takeOverFrom()
 
 // One-CPU diagnostic: compare the occupancy at the preceding clock edge.
 static int diagnosticSqAtClockEdge = 0;
+static LSQ::StoreBufferEntry *diagnosticSelectedEntry = nullptr;
+static Tick diagnosticSelectedTick = MaxTick;
+
+bool
+diagnosticMergeAtSelection(LSQ::StoreBufferEntry *entry)
+{
+    return entry == diagnosticSelectedEntry && curTick() == diagnosticSelectedTick;
+}
+
 
 void
 LSQ::tick()
@@ -1889,6 +1898,12 @@ LSQ::storeBufferWriteback()
         can_evict = false;
     }
     if (banked && sbufferOutputEntry) {
+        // A write that landed on the S0-selected slot updates data in S1.
+        if (diagnosticSelectedEntry == sbufferOutputEntry &&
+            diagnosticSelectedTick == sbufferOutputEntry->lastDataWrite) {
+            sbufferOutputReady = std::max(sbufferOutputReady,
+                diagnosticSelectedTick + 2 * cpu->clockPeriod());
+        }
         if (can_evict && curTick() >= sbufferOutputReady &&
             sbufferOutputEntry->request->sendPacketToCache()) {
             resetStoreBufferInactiveCycles(sbufferOutputEntry->tid);
@@ -2020,6 +2035,8 @@ LSQ::storeBufferWriteback()
             if (banked) {
                 assert(!sbufferOutputEntry);
                 sbufferOutputEntry = entry;
+                diagnosticSelectedEntry = entry;
+                diagnosticSelectedTick = curTick();
                 // The last input write still updates the data array one
                 // cycle after acceptance. A same-entry read waits for it.
                 const bool writing = entry->lastDataWrite != MaxTick &&
