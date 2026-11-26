@@ -20,6 +20,22 @@ TEST(VectorFixedFU, KeepVlCompetesWithConvertAndCanRematchFpAlu)
     EXPECT_EQ(a.outstanding(), 0U);
 }
 
+TEST(VectorFixedFU, BankOutputsKeepTheirConnectedUnits)
+{
+    A a;
+    a.plan({{1, F::FpMul, 0, 1U << 2}, {2, F::IntMul, 0, 1U << 0},
+            {3, F::KeepVl, 0, 1U << 1}, {4, F::FpAlu, 0, 1U << 3}});
+    EXPECT_EQ(a.planned(), 4U);
+    EXPECT_EQ(a.unit(1), 2);
+    EXPECT_EQ(a.unit(2), 0);
+    EXPECT_EQ(a.unit(3), 1);
+    EXPECT_EQ(a.unit(4), 3);
+
+    a.plan({{5, F::Permute, 0, 1U << 2}, {6, F::FpConvert, 0, 1U << 3},
+            {7, F::FpSqrt, 0, 1U << 4}, {8, F::IntDiv, 0, 1U << 4}});
+    EXPECT_EQ(a.planned(), 0U);
+}
+
 TEST(VectorFixedFU, SharesIntegerAluAndFmaLaunches)
 {
     A a;

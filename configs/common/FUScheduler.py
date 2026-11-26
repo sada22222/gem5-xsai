@@ -532,14 +532,37 @@ class XsaiVectorScheduler(KunminghuScheduler):
                 channel.dsts = list(channel.dsts) + ['vecIQ1', 'vecIQ2']
 
 
+def xsai_vector_banks():
+    # OpClass descriptors supply pipeline timing. Encodings select VFEX0..4
+    # within those classes (e.g. integer multiply versus integer divide).
+    def arithmetic_port():
+        return IssuePort(fu=[VecIALU(), VecMOVE(), VecFCVT(), VecFMAC(),
+                             XsaiVectorMA()])
+
+    return [
+        IssueQue(name='vecIQ0', inports=2, size=16, xsaiVectorFirstUnit=0,
+                 deferNewEnqueueSelection=True,
+                 oports=[arithmetic_port(), arithmetic_port()],
+                 scheduleToExecDelay=3),
+        IssueQue(name='vecIQ1', inports=2, size=16, xsaiVectorFirstUnit=2,
+                 deferNewEnqueueSelection=True,
+                 oports=[arithmetic_port(), arithmetic_port()],
+                 scheduleToExecDelay=3),
+        IssueQue(name='vecIQ2', inports=2, size=10, xsaiVectorFirstUnit=4,
+                 deferNewEnqueueSelection=True,
+                 oports=[IssuePort(fu=[VecIDIV(), VecFDIV()])],
+                 scheduleToExecDelay=3),
+    ]
+
+
 class KMHV3VectorScheduler(KunminghuScheduler):
     """V3 vector IQs/FUs with KMHV2 scalar resources and wakeup policy."""
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, vector_iqs=kmhv3_vector_iqs, **kwargs):
         super().__init__(*args, **kwargs)
         retained = [iq for iq in self.IQs
                     if not str(iq.name).startswith('vecIQ')]
         self.clear_child('IQs')
-        vectors = kmhv3_vector_iqs()
+        vectors = vector_iqs()
         self.IQs = retained + vectors
         vector_bank = [str(iq.name) for iq in vectors]
         for channel in self.specWakeupNetwork:

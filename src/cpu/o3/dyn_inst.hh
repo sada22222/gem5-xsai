@@ -164,6 +164,8 @@ class DynInst : public ExecContext, public RefCounted
     /** Physical Hybrid ROB entry and slot; zero means not allocated. */
     uint64_t hybridEntryId = 0;
     bool hybridSlotIsFormer = true;
+    // First physical VFEX in the bank chosen for this rename-group lane.
+    int8_t xsaiDispatchUnit = -1;
 
     /** The StaticInst used by this BaseDynInst. */
     const StaticInstPtr staticInst;

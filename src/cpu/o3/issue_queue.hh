@@ -134,6 +134,14 @@ class IssueQue : public SimObject
     const int scheduleToExecDelay;
     const bool deferNewEnqueueSelection;
     const std::string iqname;
+    const int xsaiVectorFirstUnit;
+    std::array<unsigned, 2> xsaiPortEntries{};
+    void updateXsaiPortEntries(const DynInstPtr &inst, bool insert);
+    unsigned xsaiVectorBankMask() const
+    {
+        return xsaiVectorFirstUnit < 0 ? 0 :
+            ((1U << outports) - 1) << xsaiVectorFirstUnit;
+    }
     std::vector<std::bitset<Num_OpClasses>> portFuDescs;
     std::vector<FUDesc*> fuDescs;
     std::vector<bool> opPipelined;
@@ -610,6 +618,10 @@ class Scheduler : public SimObject
     VectorFixedFuAllocator vectorFixedFuAllocator;
     std::array<Tick, 4> vectorFixedFuLastStart{};
     std::array<bool, 4> vectorFixedFuStarted{};
+    bool xsaiVectorBanks = false;
+    unsigned xsaiVectorUnitMask(const DynInstPtr& inst) const;
+    unsigned xsaiBankIndex(const IQGroup &iqs, const DynInstPtr &inst,
+                           unsigned mask, unsigned lane) const;
     RiscvISA::VectorTimingFU fixedVectorTimingFU(const DynInstPtr& inst) const;
     void planFixedVectorFuGrants();
     bool admitFixedVectorFu(const DynInstPtr& inst);

@@ -36,6 +36,7 @@ class VectorFixedFuAllocator
         uint64_t owner = 0;
         RiscvISA::VectorTimingFU fu = RiscvISA::VectorTimingFU::None;
         unsigned tid = 0;
+        unsigned allowedUnits = 0xf;
     };
     struct Grant
     {
@@ -56,7 +57,8 @@ class VectorFixedFuAllocator
 
     bool assign(unsigned index, unsigned& visited)
     {
-        const unsigned mask = vectorFixedFuMask(requests[index].fu);
+        const unsigned mask = vectorFixedFuMask(requests[index].fu) &
+                              requests[index].allowedUnits;
         // Prefer a free eligible slot before disturbing an older assignment.
         for (unsigned u = 0; u < 4; ++u) {
             if ((mask & (1U << u)) && assignments[u] == -1) {

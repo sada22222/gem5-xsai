@@ -44,6 +44,8 @@
         assert(instNum != 0);             \
         assert((*instNumClassify[x->opClass()]) != 0); \
         (*instNumClassify[x->opClass()])--;            \
+        if (xsaiVectorFirstUnit >= 0)     \
+            updateXsaiPortEntries((x), false); \
         instNum--;                        \
         assert(threadEntries[x->threadNumber] != 0);   \
         threadEntries[x->threadNumber]--;              \
@@ -492,6 +494,7 @@ IssueQue::IssueQue(const IssueQueParams& params)
       scheduleToExecDelay(params.scheduleToExecDelay),
       deferNewEnqueueSelection(params.deferNewEnqueueSelection),
       iqname(params.name),
+      xsaiVectorFirstUnit(params.xsaiVectorFirstUnit),
       vectorSplitUnits(params.vectorSplitUnits),
       nextVectorLoadSplitUnit(0),
       nextVectorStoreSplitUnit(0),
@@ -506,6 +509,13 @@ IssueQue::IssueQue(const IssueQueParams& params)
 {
     panic_if(vectorSplitUnits == 0,
              "%s: vectorSplitUnits must be greater than 0\n", iqname);
+    if (xsaiVectorFirstUnit >= 0) {
+        const bool fixed_bank = (xsaiVectorFirstUnit == 0 ||
+                                 xsaiVectorFirstUnit == 2) && outports == 2;
+        const bool divide_bank = xsaiVectorFirstUnit == 4 && outports == 1;
+        panic_if(!fixed_bank && !divide_bank,
+                 "%s: invalid XSAI vector output connection", iqname);
+    }
     smtIQWatermark = params.smtIQWatermark;
 
     if (deferNewEnqueueSelection) {
@@ -1630,6 +1640,12 @@ IssueQue::selectInst()
                 continue;
             }
 
+            if (xsaiVectorFirstUnit >= 0 &&
+                !(scheduler->xsaiVectorUnitMask(inst) &
+                  (1U << (xsaiVectorFirstUnit + pi)))) {
+                ++it;
+                continue;
+            }
             // The dispatch input becomes selectable only after the enqueue
             // register boundary. Resident entries keep their wakeup timing.
             if (deferNewEnqueueSelection &&
@@ -1860,11 +1876,30 @@ IssueQue::ready(ThreadID tid)
 }
 
 void
+IssueQue::updateXsaiPortEntries(const DynInstPtr &inst, bool insert)
+{
+    const unsigned local = scheduler->xsaiVectorUnitMask(inst) >> xsaiVectorFirstUnit;
+    for (unsigned port = 0; port < outports; ++port) {
+        if (!(local & (1U << port)))
+            continue;
+        auto &count = xsaiPortEntries[port];
+        if (insert) {
+            ++count;
+        } else {
+            assert(count > 0);
+            --count;
+        }
+    }
+}
+
+void
 IssueQue::insert(const DynInstPtr& inst)
 {
     assert(instNum < iqsize);
     (*instNumClassify[inst->opClass()])++;
     instNum++;
+    if (xsaiVectorFirstUnit >= 0)
+        updateXsaiPortEntries(inst, true);
     instNumInsert++;
     threadEntries[inst->threadNumber]++;
     if (deferNewEnqueueSelection) {
@@ -2274,6 +2309,7 @@ Scheduler::Scheduler(const SchedulerParams& params)
     int nextLoadPipeId = 0;
     for (int i = 0; i < issueQues.size(); i++) {
         issueQues[i]->setIQID(i);
+        xsaiVectorBanks |= issueQues[i]->xsaiVectorFirstUnit >= 0;
         issueQues[i]->scheduler = this;
         combinedFus += issueQues[i]->outports;
         if (params.enableIntDivInputBuffer &&
@@ -2570,7 +2606,19 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
     panic_if(vectorVlsuOperandStages > Cycles(0) && !enableVectorVlsuFrontend,
              "Vector operand stages require shared bounded VLSU");
     enableVectorFixedFuSharing = cpuParams.enableVectorFixedFuSharing;
-    if (enableVectorFixedFuSharing) {
+    if (xsaiVectorBanks) {
+        panic_if(!enableVectorFixedFuSharing || !cpuParams.enableVectorSemanticTiming,
+                 "XSAI vector banks require fixed and iterative vector timing");
+        unsigned connected = 0;
+        for (auto* iq : issueQues) {
+            const unsigned mask = iq->xsaiVectorBankMask();
+            if (!mask) continue;
+            panic_if((connected & mask) || iq->getIssueStages() != 3,
+                     "%s: invalid XSAI vector unit connection", iq->getName());
+            connected |= mask;
+        }
+        panic_if(connected != 0x1f, "XSAI requires VFEX0 through VFEX4");
+    } else if (enableVectorFixedFuSharing) {
         unsigned vector_iqs = 0;
         for (auto* iq : issueQues) {
             if (iq->iqname.rfind("vecIQ", 0) != 0) continue;
@@ -2801,10 +2849,43 @@ Scheduler::issueAndSelect()
     }
 }
 
-/**
- * Collect eligible unissued loads and ask IEW to apply late predictions.
- * Snapshot the candidates before prediction can wake dependent instructions.
- */
+unsigned
+Scheduler::xsaiBankIndex(const IQGroup &iqs, const DynInstPtr &inst,
+                         unsigned mask, unsigned lane) const
+{
+    // Each semantic FU class has one or two eligible physical outputs.
+    // Rank by entries for that output; RTL picks the higher VFEX on a tie.
+    std::array<unsigned, 2> eligible;
+    unsigned size = 0;
+    for (unsigned i = 0; i < iqs.size(); ++i) {
+        auto *iq = iqs[i];
+        if (!(iq->xsaiVectorBankMask() & mask))
+            continue;
+        if (iq->xsaiVectorFirstUnit == inst->xsaiDispatchUnit)
+            return i;
+        panic_if(size == eligible.size(),
+                 "Too many banks for VFEX mask %#x", mask);
+        eligible[size++] = i;
+    }
+    panic_if(inst->xsaiDispatchUnit >= 0 || !size,
+             "Missing dispatch bank for VFEX mask %#x", mask);
+    if (size == 2) {
+        auto rank = [&](unsigned i) {
+            auto *iq = iqs[i];
+            const unsigned ports = mask & iq->xsaiVectorBankMask();
+            assert(ports && !(ports & (ports - 1)));
+            const unsigned port = (ports >> iq->xsaiVectorFirstUnit) - 1;
+            return std::make_pair(iq->xsaiPortEntries[port],
+                                  -iq->xsaiVectorFirstUnit);
+        };
+        if (rank(eligible[1]) < rank(eligible[0]))
+            std::swap(eligible[0], eligible[1]);
+    }
+    const unsigned pick = eligible[lane % size];
+    inst->xsaiDispatchUnit = iqs[pick]->xsaiVectorFirstUnit;
+    return pick;
+}
+
 void
 Scheduler::lookahead(std::deque<DynInstPtr>& insts)
 {
@@ -2812,9 +2893,16 @@ Scheduler::lookahead(std::deque<DynInstPtr>& insts)
         // donothing
     } else {
         std::fill(totalDispCounter.begin(), totalDispCounter.end(), 0);
+        std::array<unsigned, 32> vectorGroupCount{};
         int i = 0;
         for (auto& it : insts) {
             auto& iqs = dispTable[it->threadNumber][it->opClass()];
+            const unsigned mask = xsaiVectorBanks ? xsaiVectorUnitMask(it) : 0;
+            if (mask) {
+                dispSeqVec[i++] = xsaiBankIndex(iqs, it, mask,
+                                               vectorGroupCount[mask]++);
+                continue;
+            }
             std::sort(iqs.begin(), iqs.end(), disp_policy(it->opClass()));
             if (it->isSplitStoreAddr()) {
                 auto& iqs = dispTable[it->threadNumber][StoreDataOp];
@@ -2842,8 +2930,9 @@ Scheduler::ready(const DynInstPtr& inst, int disp_seq)
     assert(!iqs.empty());
 
     if (old_disp) [[unlikely]] {
+        const unsigned mask = xsaiVectorBanks ? xsaiVectorUnitMask(inst) : 0;
         for (auto iq : iqs) {
-            if (iq->ready(tid)) {
+            if ((!mask || (iq->xsaiVectorBankMask() & mask)) && iq->ready(tid)) {
                 return true;
             }
         }
@@ -2866,7 +2955,9 @@ Scheduler::dispatchBlock(const DynInstPtr& inst, int disp_seq)
     const auto& iqs = dispTable[tid][op];
     IssueQue* selected = old_disp ? nullptr : iqs[dispSeqVec.at(disp_seq)];
     uint8_t flags = 0;
+    const unsigned mask = xsaiVectorBanks ? xsaiVectorUnitMask(inst) : 0;
     for (auto iq : iqs) {
+        if (mask && !(iq->xsaiVectorBankMask() & mask)) continue;
         if (selected && iq != selected) {
             if (iq->ready(tid)) {
                 flags |= Dip::IQReadyPeer;
@@ -3142,8 +3233,9 @@ Scheduler::insert(const DynInstPtr& inst, int disp_seq)
     if (old_disp) {
         bool insert = false;
         std::sort(iqs.begin(), iqs.end(), disp_policy(inst->opClass()));
+        const unsigned mask = xsaiVectorBanks ? xsaiVectorUnitMask(inst) : 0;
         for (auto iq : iqs) {
-            if (iq->ready(tid)) {
+            if ((!mask || (iq->xsaiVectorBankMask() & mask)) && iq->ready(tid)) {
                 insert = true;
                 iq->insert(inst);
                 break;
@@ -3164,8 +3256,9 @@ Scheduler::insertNonSpec(const DynInstPtr& inst)
     auto& iqs = dispTable[inst->threadNumber][inst->opClass()];
     ThreadID tid = inst->threadNumber;
 
+    const unsigned mask = xsaiVectorBanks ? xsaiVectorUnitMask(inst) : 0;
     for (auto iq : iqs) {
-        if (iq->ready(tid)) {
+        if ((!mask || (iq->xsaiVectorBankMask() & mask)) && iq->ready(tid)) {
             iq->insertNonSpec(inst);
             break;
         }
@@ -3700,6 +3793,16 @@ Scheduler::fixedVectorTimingFU(const DynInstPtr& inst) const
     return vectorFixedFuMask(fu) ? fu : F::None;
 }
 
+unsigned
+Scheduler::xsaiVectorUnitMask(const DynInstPtr& inst) const
+{
+    if (!inst->isVector()) return 0;
+    if (inst->opClass() == VectorConfigVfOp)
+        return vectorFixedFuMask(RiscvISA::VectorTimingFU::KeepVl);
+    const auto fu = vectorTimingFU(inst);
+    return RiscvISA::vectorTimingVariable(fu) ? 1U << 4 : vectorFixedFuMask(fu);
+}
+
 void
 Scheduler::planFixedVectorFuGrants()
 {
@@ -3716,7 +3819,11 @@ Scheduler::planFixedVectorFuGrants()
             panic_if(iq->iqname.rfind("vecIQ", 0) != 0 ||
                      count == requests.size(),
                      "Shared fixed vector launch candidates exceed native bank");
-            requests[count++] = {inst->seqNum, fu, static_cast<unsigned>(inst->threadNumber)};
+            const unsigned allowed = iq->xsaiVectorFirstUnit < 0 ? 0xf :
+                1U << (iq->xsaiVectorFirstUnit + selected.first);
+            assert(vectorFixedFuMask(fu) & allowed);
+            requests[count++] = {inst->seqNum, fu,
+                static_cast<unsigned>(inst->threadNumber), allowed};
         }
     }
     vectorFixedFuAllocator.plan(requests, count);

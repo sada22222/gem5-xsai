@@ -89,6 +89,8 @@ class IssueQue(SimObject):
     )
     vectorSplitUnits = Param.Unsigned(
         2, "Number of independent vector load/store split units per direction")
+    xsaiVectorFirstUnit = Param.Int(
+        -1, "First XSAI vector execution unit connected to this IQ's output ports")
     oports = VectorParam.IssuePort("")
     sel = Param.BaseSelector(BaseSelector(), "Selector for this IQ")
     smtIQWatermark = Param.Int(0, "SMT IQ watermark per thread")
