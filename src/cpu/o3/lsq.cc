@@ -981,9 +981,16 @@ LSQ::takeOverFrom()
     }
 }
 
+// One-CPU diagnostic: compare the occupancy at the preceding clock edge.
+static int diagnosticSqAtClockEdge = 0;
+
 void
 LSQ::tick()
 {
+    if (storeBuffer.usesBankedEnqueue()) {
+        assert(numThreads == 1);
+        diagnosticSqAtClockEdge = numStores();
+    }
     // Re-issue loads which got blocked on the per-cycle load ports limit.
     if (usedLoadPorts == cacheLoadPorts && !_cacheBlocked)
         iewStage->cacheUnblocked();
@@ -1857,7 +1864,7 @@ LSQ::storeBufferWriteback()
         bankEvictionReady = bankEvictionNext;
         bankEvictionNext = active >= threshold ||
             active + 1 >= sbufferEntries || storeBuffer.full();
-        const int used = numStores();
+        const int used = diagnosticSqAtClockEdge;
         const int upper = std::max(1, static_cast<int>(physicalSQEntries) - 4);
         DPRINTF(StoreBuffer, "SQ occupancy=%d forceWrite=%d activeLines=%u "
                 "validLines=%llu replace=%d\n", used, forceStoreEviction,
