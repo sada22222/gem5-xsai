@@ -81,6 +81,20 @@ TEST(VectorDatapath, WbFutureSlotUsesArrivalNotLatencyAlone)
     EXPECT_FALSE(d.allowed(2));
     EXPECT_TRUE(d.allowed(3));
 }
+TEST(VectorDatapath, ReadRegisteredWriteSlotWithoutConsumingIt)
+{
+    VectorDatapath d;
+    d.begin(10);
+    d.plan({{1, 0, 1, 0, 0, 16}}, false, true);
+    ASSERT_TRUE(d.commit(1));
+    EXPECT_FALSE(d.writeAvailable(2, 0, 16));
+    EXPECT_TRUE(d.writeAvailable(2, 1, 16));
+    EXPECT_TRUE(d.writeAvailable(2, 0, 17));
+    EXPECT_TRUE(d.writeAvailable(1, 0, 16));
+    EXPECT_TRUE(d.takeWrite(1, 0, 0, 16));
+    EXPECT_FALSE(d.writeAvailable(1, 0, 16));
+}
+
 TEST(VectorDatapath, SharedWritePortsAndIndependentPorts)
 {
     VectorDatapath d;

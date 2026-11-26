@@ -176,12 +176,18 @@ class VectorDatapath
         }
         return true;
     }
+    bool writeAvailable(uint64_t owner, unsigned port, uint64_t tick) const
+    {
+        assert(port < writes.size());
+        const auto &slot = writes[port][tick % Window];
+        return !slot.owner || slot.tick != tick ||
+               (slot.owner == owner && !slot.consumed);
+    }
     bool takeWrite(uint64_t owner, unsigned tid, unsigned port, uint64_t tick)
     {
-        assert(port < 6);
-        auto &s = writes[port][tick % Window];
-        if (s.owner && s.tick == tick && (s.owner != owner || s.consumed))
+        if (!writeAvailable(owner, port, tick))
             return false;
+        auto &s = writes[port][tick % Window];
         s = {owner, tid, tick, true};
         return true;
     }

@@ -518,8 +518,8 @@ IssueQue::IssueQue(const IssueQueParams& params)
     }
     smtIQWatermark = params.smtIQWatermark;
 
-    if (deferNewEnqueueSelection) {
-        enqueuedThisCycle.reserve(inports);
+    if (deferNewEnqueueSelection || xsaiVectorFirstUnit >= 0) {
+        deferredSelections.reserve(inports + outports);
     }
 
     toIssue = inflightIssues.getWire(0);
@@ -1646,18 +1646,34 @@ IssueQue::selectInst()
                 ++it;
                 continue;
             }
-            // The dispatch input becomes selectable only after the enqueue
-            // register boundary. Resident entries keep their wakeup timing.
-            if (deferNewEnqueueSelection &&
-                std::find(enqueuedThisCycle.begin(), enqueuedThisCycle.end(),
-                          inst->seqNum) != enqueuedThisCycle.end()) {
-                DPRINTF(Schedule, "[sn:%llu] defer selection after enqueue\n",
+            // A registered enqueue or a returned OG0 rejection becomes
+            // selectable on the following edge.
+            if (!deferredSelections.empty() &&
+                std::find(deferredSelections.begin(), deferredSelections.end(),
+                          inst->seqNum) != deferredSelections.end()) {
+                DPRINTF(Schedule, "[sn:%llu] selection deferred until next edge\n",
                         inst->seqNum);
                 ++it;
                 continue;
             }
 
             uint32_t lat = scheduler->getOutputDistance(inst);
+            // A known busy VF writeback slot masks this entry before the IQ
+            // chooses an output. Same-cycle contenders still arbitrate at OG0.
+            if (xsaiVectorFirstUnit >= 0 && xsaiVectorFirstUnit < 4 &&
+                scheduler->enableVectorWbSharing) {
+                bool writes_vec = false;
+                for (int d = 0; d < inst->numDestRegs(); ++d)
+                    writes_vec |= inst->renamedDestIdx(d)->isVecReg();
+                const int port = VectorDatapath::writePort(xsaiVectorFirstUnit + pi);
+                const uint64_t arrival = uint64_t(cpu->curCycle()) +
+                                         1 + getIssueStages() + lat;
+                if (writes_vec && !scheduler->vectorDatapath.writeAvailable(
+                                      inst->seqNum, port, arrival)) {
+                    ++it;
+                    continue;
+                }
+            }
             uint64_t busy_bit = (lat > 63 ? -1 : (1llu << lat));
             // A divide may use the input while its predecessor executes.
             // Other functions on this port retain their existing exclusion.
@@ -1746,8 +1762,8 @@ IssueQue::selectInst()
                 if (inst->isControl() && !inst->canceled() &&
                     !inst->isSquashed() &&
                     !(deferNewEnqueueSelection &&
-                      std::find(enqueuedThisCycle.begin(), enqueuedThisCycle.end(),
-                                inst->seqNum) != enqueuedThisCycle.end())) {
+                      std::find(deferredSelections.begin(), deferredSelections.end(),
+                                inst->seqNum) != deferredSelections.end())) {
                     dip->readyBranchWaiting();
                 }
             }
@@ -1777,6 +1793,8 @@ IssueQue::scheduleInst()
 
             READYQ_PUSH(inst);
         } else if (!scheduler->admitVectorDatapath(inst)) {
+            if (xsaiVectorFirstUnit >= 0 && xsaiVectorFirstUnit < 4)
+                deferredSelections.push_back(inst->seqNum);
             READYQ_PUSH(inst);
         } else if (!scheduler->admitFixedVectorFu(inst)) {
             READYQ_PUSH(inst);
@@ -1833,7 +1851,7 @@ IssueQue::tick()
         iqstats->insertDist[instNumInsert]++;
     }
     instNumInsert = 0;
-    enqueuedThisCycle.clear();
+    deferredSelections.clear();
 
     scheduleInst();
     processVectorReadyQ();
@@ -1903,7 +1921,7 @@ IssueQue::insert(const DynInstPtr& inst)
     instNumInsert++;
     threadEntries[inst->threadNumber]++;
     if (deferNewEnqueueSelection) {
-        enqueuedThisCycle.push_back(inst->seqNum);
+        deferredSelections.push_back(inst->seqNum);
     }
 
     cpu->perfCCT->updateInstPos(inst->seqNum, PerfRecord::AtIssueQue);

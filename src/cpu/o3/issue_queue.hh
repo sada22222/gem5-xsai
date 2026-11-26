@@ -182,8 +182,8 @@ class IssueQue : public SimObject
 
     std::list<DynInstPtr> instList;
     uint64_t instNumInsert = 0;
-    // Bounded by this IQ's enqueue bandwidth; cleared before dispatch each tick.
-    std::vector<InstSeqNum> enqueuedThisCycle;
+    // New enqueues and rejected output grants become selectable next cycle.
+    std::vector<InstSeqNum> deferredSelections;
 
     std::vector<uint8_t*> instNumClassify;
     uint64_t instNum = 0;
