@@ -171,20 +171,15 @@ def MatrixXsaiVectorScheduler():
     return _add_matrix(XsaiVectorScheduler(), 'intIQ3', 1)
 
 
-def MatrixKMHV3VectorScheduler():
+def MatrixKMHV3VectorScheduler(**kwargs):
     if not buildEnv['GEM5_ENABLE_MATRIX']:
         fatal("Matrix scheduling requires a build with --enable-matrix")
     from common.FUScheduler import KMHV3VectorScheduler
-    return _add_matrix(KMHV3VectorScheduler(), 'intIQ3', 1)
+    return _add_matrix(KMHV3VectorScheduler(**kwargs), 'intIQ3', 1)
 
 
-def configure_xsai_matrix_cpu(cpu):
-    """Apply XSAI CPU, DQ and Matrix resources with native V3 vector resources.
-
-    This is a CPU resource preset, not a claim of cycle-exact equivalence.
-    Vector RF/WB arbitration, internal temporary count, old-vd dependencies,
-    result-to-WB staging, divide/sqrt, and prefetch control remain unchanged.
-    """
+def configure_xsai_matrix_cpu(cpu, *, vector_banks=False):
+    """Configure XSAI CPU resources with native V3 or XSAI vector queues."""
     if not buildEnv['GEM5_ENABLE_MATRIX']:
         fatal("XSAI Matrix preset requires a Matrix-enabled build")
     cpu.decodeWidth = 6
@@ -203,7 +198,11 @@ def configure_xsai_matrix_cpu(cpu):
     cpu.RAWQEntries = 32
     cpu.SbufferEntries = 16
     cpu.SbufferEvictThreshold = 7
-    cpu.scheduler = MatrixKMHV3VectorScheduler()
+    if vector_banks:
+        from common.FUScheduler import xsai_vector_banks
+        cpu.scheduler = MatrixKMHV3VectorScheduler(vector_iqs=xsai_vector_banks)
+    else:
+        cpu.scheduler = MatrixKMHV3VectorScheduler()
 
     # The XSAI scalar multiplier takes four cycles in the October model.
     for op in cpu.scheduler.descendants():
@@ -241,8 +240,10 @@ def configure_xsai_matrix_cpu(cpu):
     for decoder in cpu.decoder:
         # Stock V3 VecFMAC uses VectorFloatArith, not the XSAI MA subclass.
         decoder.vectorFloatMAClass = False
-    print("XSAI Matrix CPU preset with V3 vector resources: "
-          "vecPreg=128 vecIQ=16/16/16/16 vectorPorts=1/1/1/1 "
+    topology = ("vecIQ=16/16/10 vectorPorts=2/2/1" if vector_banks else
+                "vecIQ=16/16/16/16 vectorPorts=1/1/1/1")
+    print("XSAI Matrix CPU preset: "
+          f"vecPreg=128 {topology} "
           "vectorWakeup=WB; dispatchStage=on DQ=32/16/16 "
           "matrixIQ=24/16/16/16 MatrixRF=XSAI-declared")
 

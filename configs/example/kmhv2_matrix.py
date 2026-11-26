@@ -84,7 +84,7 @@ if __name__ == '__m5_main__':
     xsai = preset in ('xsai', 'xsai-vector-banks')
     for cpu in test_sys.cpu:
         if xsai:
-            configure_xsai_matrix_cpu(cpu)
+            configure_xsai_matrix_cpu(cpu, vector_banks=preset == 'xsai-vector-banks')
         else:
             cpu.scheduler = MatrixKMHV3VectorScheduler()
             for decoder in cpu.decoder:
