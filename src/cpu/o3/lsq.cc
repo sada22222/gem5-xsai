@@ -123,6 +123,7 @@ LSQ::StoreBufferEntry::merge(uint64_t offset, uint8_t *datas, uint64_t size,
                              const std::vector<bool> &mask)
 {
     assert(offset + size <= validMask.size());
+    lastDataWrite = curTick();
     for (uint64_t i = 0; i < size; ++i) {
         if (mask[i]) {
             blockDatas[offset + i] = datas[i];
@@ -1880,6 +1881,15 @@ LSQ::storeBufferWriteback()
     if (can_evict && retryBlockedStoreBuffer()) {
         can_evict = false;
     }
+    if (banked && sbufferOutputEntry) {
+        if (can_evict && curTick() >= sbufferOutputReady &&
+            sbufferOutputEntry->request->sendPacketToCache()) {
+            resetStoreBufferInactiveCycles(sbufferOutputEntry->tid);
+            sbufferOutputEntry = nullptr;
+        } else {
+            can_evict = false;
+        }
+    }
 
     if (can_evict && storeBuffer.unsentSize() != 0) {
         bool any_sq_will_full = false;
@@ -2000,6 +2010,16 @@ LSQ::storeBufferWriteback()
             entry->request->addReq(entry->blockVaddr, entry->blockPaddr,
                                    entry->validMask);
             entry->request->buildPackets();
+            if (banked) {
+                assert(!sbufferOutputEntry);
+                sbufferOutputEntry = entry;
+                // The last input write still updates the data array one
+                // cycle after acceptance. A same-entry read waits for it.
+                const bool writing = entry->lastDataWrite != MaxTick &&
+                    curTick() - entry->lastDataWrite == cpu->clockPeriod();
+                sbufferOutputReady = cpu->clockEdge(Cycles(writing ? 2 : 1));
+                return;
+            }
             bool success = entry->request->sendPacketToCache();
             if (!success) {
                 setBlockedStoreBufferEntry(
@@ -3370,7 +3390,7 @@ LSQ::willWB()
         return true;
     }
 
-    if (blockedSbufferEntry && !cacheBlocked()) {
+    if ((blockedSbufferEntry || sbufferOutputEntry) && !cacheBlocked()) {
         return true;
     }
 

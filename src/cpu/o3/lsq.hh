@@ -173,6 +173,7 @@ class LSQ
         std::vector<uint8_t> blockDatas;
         std::vector<bool> validMask;
         bool sending;
+        Tick lastDataWrite = MaxTick;
         bool inDcacheMainPipe;
         // Blocked at fake MainPipe S2 and waits to re-enter from S0.
         bool replayQueued;
@@ -1560,6 +1561,9 @@ class LSQ
     uint64_t storeBufferWritebackInactive[MaxThreads] = {0};
     ThreadID nextStoreBufferEvictTid = InvalidThreadID;
     StoreBufferEntry *blockedSbufferEntry = nullptr;
+    // The banked SBuffer selects in S0 and presents its line to L1 in S1.
+    StoreBufferEntry *sbufferOutputEntry = nullptr;
+    Tick sbufferOutputReady = 0;
     StoreBufferBlockCause blockedSbufferCause = StoreBufferBlockCause::None;
     bool lastSbufferSendBlockedByMainPipe = false;
     std::deque<StoreBufferEntry *> sbufferMainPipeReplayQ;
