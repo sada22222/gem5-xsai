@@ -172,6 +172,9 @@ class CoherentXBar : public BaseXBar
         recvFunctional(PacketPtr pkt) override
         {
             xbar.recvFunctional(pkt, id);
+#if GEM5_ENABLE_MATRIX
+            xbar.accessBufferedStoresFunctional(pkt);
+#endif
         }
 
         AddrRangeList
@@ -232,6 +235,9 @@ class CoherentXBar : public BaseXBar
         recvFunctionalSnoop(PacketPtr pkt) override
         {
             xbar.recvFunctionalSnoop(pkt, id);
+#if GEM5_ENABLE_MATRIX
+            xbar.accessBufferedStoresFunctional(pkt);
+#endif
         }
 
         void recvRangeChange() override { xbar.recvRangeChange(id); }
@@ -377,6 +383,10 @@ class CoherentXBar : public BaseXBar
         statistics::Scalar cReadClean;
         statistics::Scalar cReadDirectHits;
         statistics::Scalar dirtyWriteClean;
+        statistics::Scalar bufferedStores;
+        statistics::Scalar bufferedStoreReturns;
+        statistics::Scalar bufferedStoreIssues;
+        statistics::Scalar bufferedStoreIssueRetries;
         statistics::Scalar maintenanceTicks;
         statistics::Scalar accessTicks;
     };
@@ -385,7 +395,23 @@ class CoherentXBar : public BaseXBar
     std::unique_ptr<MatrixTransactionStats> matrixTransactionStats;
     std::vector<bool> matrixBlockedPorts;
     std::unique_ptr<EventFunctionWrapper> matrixRetryEvent;
-    bool matrixAdmit(PacketPtr pkt, PortID port);
+    enum class StoreTransfer { Ordinary, Prepare, Buffer, ProbeData, Issue };
+    struct StoreLayers
+    {
+        std::unique_ptr<ReqLayer> probeData;
+        std::unique_ptr<EventFunctionWrapper> issueEvent;
+        // Every queued packet already owns a bounded line transaction.
+        std::deque<PacketPtr> ready;
+        Tick nextIssue = 0;
+        bool putNeedsRetry = false;
+        ReqLayer *waitingForPeer = nullptr;
+    };
+    std::vector<StoreLayers> matrixStoreLayers;
+    void scheduleBufferedStore(PortID dest);
+    void issueBufferedStore(PortID dest);
+    void accessBufferedStoresFunctional(PacketPtr pkt);
+    DrainState drain() override;
+    bool matrixAdmit(PacketPtr pkt, PortID port, StoreTransfer &transfer);
     void matrixAccepted(PacketPtr pkt, bool track_response);
     void matrixResponseDelivered(const RequestPtr &request);
     void retryMatrixPorts();

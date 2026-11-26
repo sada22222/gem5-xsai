@@ -136,6 +136,19 @@ CoherentXBar::CoherentXBar(const CoherentXBarParams &p)
                                                           defaultPortID)));
     }
 
+#if GEM5_ENABLE_MATRIX
+    if (matrixTransactions) {
+        for (auto *port : memSidePorts) {
+            const auto id = port->getId();
+            matrixStoreLayers.emplace_back();
+            auto &lanes = matrixStoreLayers.back();
+            lanes.probeData = std::make_unique<ReqLayer>(
+                *port, *this, csprintf("probeDataLayer%d", id));
+            lanes.issueEvent = std::make_unique<EventFunctionWrapper>(
+                [this, id] { issueBufferedStore(id); }, name() + ".issueStore");
+        }
+    }
+#endif
     // create the CPU-side ports, once again starting at zero
     for (int i = 0; i < p.port_cpu_side_ports_connection_count; ++i) {
         std::string portName = csprintf("%s.cpu_side_port[%d]", name(), i);
@@ -252,6 +265,14 @@ CoherentXBar::MatrixTransactionStats::MatrixTransactionStats(
                "C-reads using ready L2 permission without maintenance"),
       ADD_STAT(dirtyWriteClean, statistics::units::Count::get(),
                "Associated dirty data writes reaching the shared POU"),
+      ADD_STAT(bufferedStores, statistics::units::Count::get(),
+               "Full StoreC payloads accepted with an ownership probe"),
+      ADD_STAT(bufferedStoreReturns, statistics::units::Count::get(),
+               "Dirty probe payloads accepted for buffered full StoreC"),
+      ADD_STAT(bufferedStoreIssues, statistics::units::Count::get(),
+               "Buffered StoreC writes issued after acquiring permission"),
+      ADD_STAT(bufferedStoreIssueRetries, statistics::units::Count::get(),
+               "Buffered StoreC writes refused at the downstream port"),
       ADD_STAT(maintenanceTicks, statistics::units::Tick::get(),
                "Maintenance acceptance to successful response delivery"),
       ADD_STAT(accessTicks, statistics::units::Tick::get(),
@@ -260,7 +281,7 @@ CoherentXBar::MatrixTransactionStats::MatrixTransactionStats(
 }
 
 bool
-CoherentXBar::matrixAdmit(PacketPtr pkt, PortID port)
+CoherentXBar::matrixAdmit(PacketPtr pkt, PortID port, StoreTransfer &transfer)
 {
     using Table = matrix::LineTransactionTable;
     using Meta = Request::XsMetadata;
@@ -271,6 +292,9 @@ CoherentXBar::matrixAdmit(PacketPtr pkt, PortID port)
     if (pkt->cmd == MemCmd::WriteClean) {
         const auto *txn = matrixTransactions->transaction(key);
         if (txn && txn->cleanPacketId == pkt->id) {
+            if (txn->storePacket) {
+                transfer = StoreTransfer::ProbeData;
+            }
             auto metadata = pkt->req->hasXsMetadata() ?
                 pkt->req->getXsMetadata() : Meta{};
             metadata.validXsMetadata = true;
@@ -290,6 +314,8 @@ CoherentXBar::matrixAdmit(PacketPtr pkt, PortID port)
     auto phase = static_cast<Table::Phase>(metadata.matrixTxnPhase);
     const auto kind = static_cast<Table::Kind>(metadata.matrixTxnKind);
     const bool store = kind == Table::Kind::Store;
+    bool prepare = store && phase == Table::Phase::Prepare &&
+                   pkt->cmd == MemCmd::WriteReq;
     bool direct_access = phase == Table::Phase::Access &&
         kind != Table::Kind::None && metadata.matrixTryDirect;
     if (direct_access) {
@@ -307,20 +333,20 @@ CoherentXBar::matrixAdmit(PacketPtr pkt, PortID port)
         const bool upper_clear = snoopFilter &&
             !snoopFilter->hasCopies(key.first, key.second);
         if (!reusable || !upper_clear) {
-            // No side effects have occurred yet. Reuse this request as the
-            // ordinary preparation, rather than adding a probe round trip.
-            pkt->cmd = MemCmd::CleanInvalidReq;
-            pkt->req->setFlags(Request::CLEAN | Request::INVALIDATE |
-                               Request::DST_POU);
-            pkt->req->setByteEnable(std::vector<bool>(pkt->getSize(), true));
-            metadata.matrixTxnPhase = Meta::MatrixTxnPhase::Prepare;
-            metadata.matrixStoreProtected = false;
-            pkt->req->setXsMetadata(metadata);
+            prepare = true;
             phase = Table::Phase::Prepare;
             direct_access = false;
         }
     }
-    if (phase == Table::Phase::Prepare) {
+    if (prepare) {
+        // A maintenance packet alone says nothing about the bytes that will
+        // subsequently be replaced. Only stage an actual full store payload.
+        const bool full_store = store && metadata.matrixTask() &&
+            pkt->isWholeLineWrite(system->cacheLineSize()) &&
+            !pkt->isMaskedWrite() && !pkt->req->isUncacheable() &&
+            !pkt->req->isStrictlyOrdered() && system->isMemAddr(pkt->getAddr());
+        transfer = full_store ? StoreTransfer::Buffer : StoreTransfer::Prepare;
+    } else if (phase == Table::Phase::Prepare) {
         panic_if(pkt->cmd != MemCmd::CleanInvalidReq ||
                      !isDestination(pkt),
                  "Matrix preparation must terminate at the shared POU");
@@ -337,6 +363,10 @@ CoherentXBar::matrixAdmit(PacketPtr pkt, PortID port)
     }
     if (admission == Table::Admission::Allowed) {
         if (kind == Table::Kind::Store && phase == Table::Phase::Access) {
+            if (!direct_access &&
+                matrixTransactions->transaction(key)->storePacket) {
+                transfer = StoreTransfer::Issue;
+            }
             // The owner completed preparation or already has write permission.
             // In both cases the table excludes older response deliveries.
             // A newly allocated but unsent L1 MSHR can exist while its
@@ -444,6 +474,66 @@ CoherentXBar::retryMatrixPorts()
             cpuSidePorts[port]->sendRetryReq();
         }
     }
+    for (PortID dest = 0; dest < matrixStoreLayers.size(); ++dest) {
+        scheduleBufferedStore(dest);
+    }
+    if (drainState() == DrainState::Draining && drain() == DrainState::Drained)
+        signalDrainDone();
+}
+
+DrainState
+CoherentXBar::drain()
+{
+    if (matrixTransactions && (matrixTransactions->transactionCount() ||
+            matrixTransactions->requestCount() || matrixRetryEvent->scheduled()))
+        return DrainState::Draining;
+    return BaseXBar::drain();
+}
+
+void
+CoherentXBar::accessBufferedStoresFunctional(PacketPtr pkt)
+{
+    if (!matrixTransactions || !(pkt->isRead() || pkt->isWrite()))
+        return;
+
+    // This runs after the ordinary functional access. Buffered lines supply
+    // the newest bytes of a read and must also receive debugger writes.
+    for (const auto &[key, txn] : matrixTransactions->transactions()) {
+        if (txn.storePacket && pkt->trySatisfyFunctional(txn.storePacket) &&
+            pkt->needsResponse()) {
+            pkt->makeResponse();
+        }
+    }
+}
+
+void
+CoherentXBar::scheduleBufferedStore(PortID dest)
+{
+    auto &lanes = matrixStoreLayers[dest];
+    if (!lanes.ready.empty() && !lanes.issueEvent->scheduled() &&
+        !lanes.waitingForPeer && !lanes.putNeedsRetry &&
+        matrixTransactions->canTrackRequest()) {
+        schedule(*lanes.issueEvent, std::max(clockEdge(), lanes.nextIssue));
+    }
+}
+
+void
+CoherentXBar::issueBufferedStore(PortID dest)
+{
+    auto &lanes = matrixStoreLayers[dest];
+    if (lanes.waitingForPeer || lanes.putNeedsRetry ||
+        !matrixTransactions->canTrackRequest()) {
+        return;
+    }
+    auto *data = lanes.ready.front();
+    const auto *txn = matrixTransactions->transaction(
+        {data->getAddr(), data->isSecure()});
+    assert(txn && txn->storePacket == data);
+    if (recvTimingReq(data, txn->port)) {
+        lanes.ready.pop_front();
+        lanes.nextIssue = clockEdge(Cycles(1));
+        scheduleBufferedStore(dest);
+    }
 }
 
 #endif
@@ -480,9 +570,9 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     ResponsePort *src_port = cpuSidePorts[cpu_side_port_id];
 
 #if GEM5_ENABLE_MATRIX
-    // Admission precedes every snoop/filter side effect. Express snoops,
-    // writebacks and WriteClean remain on the ordinary coherence path.
-    if (matrixTransactions && !matrixAdmit(pkt, cpu_side_port_id)) {
+    // Admission precedes every snoop/filter side effect.
+    StoreTransfer transfer = StoreTransfer::Ordinary;
+    if (matrixTransactions && !matrixAdmit(pkt, cpu_side_port_id, transfer)) {
         return false;
     }
     const bool matrix_track_response = matrixTransactions &&
@@ -498,16 +588,64 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
 
     // determine the destination based on the destination address range
     PortID mem_side_port_id = findPort(pkt->getAddrRange());
+    auto *req_layer = reqLayers[mem_side_port_id];
+#if GEM5_ENABLE_MATRIX
+    StoreLayers *store_layers = nullptr;
+    if (matrixTransactions && !is_express_snoop) {
+        store_layers = &matrixStoreLayers[mem_side_port_id];
+        // A peer promises one retry for its entire port. Local preparations
+        // end here, but a second downstream send must wait for that retry.
+        if ((store_layers->waitingForPeer || store_layers->putNeedsRetry) &&
+            transfer != StoreTransfer::Buffer &&
+            transfer != StoreTransfer::Prepare &&
+            !(pkt->isClean() && isDestination(pkt))) {
+            matrixBlockedPorts[cpu_side_port_id] = true;
+            return false;
+        }
+        if (transfer == StoreTransfer::ProbeData) {
+            req_layer = store_layers->probeData.get();
+        } else if (transfer == StoreTransfer::Issue) {
+            // Local dispatch is paced by issueEvent. It never occupies A.
+            req_layer = nullptr;
+        }
+    }
+#endif
 
     // test if the crossbar should be considered occupied for the current
     // port, and exclude express snoops from the check
-    if (!is_express_snoop &&
-        !reqLayers[mem_side_port_id]->tryTiming(src_port)) {
+    if (!is_express_snoop && req_layer && !req_layer->tryTiming(src_port)) {
         DPRINTF(CoherentXBar, "%s: src %s packet %s BUSY\n", __func__,
                 src_port->name(), pkt->print());
         blockedReqCountByCmd[pkt->cmdToIndex()]++;
         return false;
     }
+#if GEM5_ENABLE_MATRIX
+    PacketPtr store_data = nullptr;
+    if (transfer == StoreTransfer::Prepare || transfer == StoreTransfer::Buffer) {
+        // Do not mutate a data packet on a failed ingress arbitration.
+        auto metadata = pkt->req->getXsMetadata();
+        if (transfer == StoreTransfer::Buffer) {
+            store_data = pkt;
+            auto clean = std::make_shared<Request>(*pkt->req);
+            pkt = new Packet(clean, MemCmd::CleanInvalidReq,
+                             system->cacheLineSize(), store_data->id);
+            pkt->headerDelay = store_data->headerDelay;
+            pkt->payloadDelay = store_data->payloadDelay;
+            store_data->headerDelay = store_data->payloadDelay = 0;
+            auto access = metadata;
+            access.matrixTxnPhase = Request::XsMetadata::MatrixTxnPhase::Access;
+            access.matrixTryDirect = false;
+            store_data->req->setXsMetadata(access);
+        }
+        metadata.matrixTxnPhase = Request::XsMetadata::MatrixTxnPhase::Prepare;
+        metadata.matrixStoreProtected = false;
+        pkt->req->setXsMetadata(metadata);
+        pkt->cmd = MemCmd::CleanInvalidReq;
+        pkt->req->setFlags(Request::CLEAN | Request::INVALIDATE |
+                           Request::DST_POU);
+        pkt->req->setByteEnable(std::vector<bool>(pkt->getSize(), true));
+    }
+#endif
 
     DPRINTF(CoherentXBar, "%s: src %s packet %s\n", __func__,
             src_port->name(), pkt->print());
@@ -516,6 +654,10 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     // forwarding the packet
     unsigned int pkt_size = pkt->hasData() ? pkt->getSize() : 0;
     unsigned int pkt_cmd = pkt->cmdToIndex();
+#if GEM5_ENABLE_MATRIX
+    if (store_data)
+        pkt_cmd = store_data->cmdToIndex();
+#endif
 
     // store the old header delay so we can restore it if needed
     Tick old_header_delay = pkt->headerDelay;
@@ -524,10 +666,32 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
     Tick xbar_delay = (frontendLatency + forwardLatency) * clockPeriod();
 
     // set the packet header and payload delay
+#if GEM5_ENABLE_MATRIX
+    const Tick old_payload_delay = pkt->payloadDelay;
+#endif
     calcPacketTiming(pkt, xbar_delay);
+#if GEM5_ENABLE_MATRIX
+    if (transfer == StoreTransfer::Buffer) {
+        // The POU owns the new data while the separate probe is outstanding.
+        pkt_size = pkt->getSize();
+        pkt->payloadDelay = std::max<Tick>(pkt->payloadDelay,
+            divCeil(pkt_size, width) * clockPeriod());
+    } else if (transfer == StoreTransfer::Issue) {
+        // The data has arrived. Only the local issue slot and the actual L2
+        // service remain. Preserve delays incurred before reaching this POU.
+        pkt->headerDelay -= xbar_delay;
+        pkt->payloadDelay = old_payload_delay;
+    }
+#endif
 
     // determine how long to be crossbar layer is busy
     Tick packetFinishTime = clockEdge(headerLatency) + pkt->payloadDelay;
+#if GEM5_ENABLE_MATRIX
+    if (transfer == StoreTransfer::Buffer) {
+        matrixTransactions->bufferStore(
+            {pkt->getAddr(), pkt->isSecure()}, store_data, packetFinishTime);
+    }
+#endif
 
     // is this the destination point for this packet? (e.g. true if
     // this xbar is the PoC for a cache maintenance operation to the
@@ -549,8 +713,12 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
                         src_port->name(), pkt->print());
 
                 // update the layer state and schedule an idle event
-                reqLayers[mem_side_port_id]->failedTiming(src_port,
-                                                        clockEdge(Cycles(1)));
+#if GEM5_ENABLE_MATRIX
+                if (store_layers) {
+                    store_layers->waitingForPeer = req_layer;
+                }
+#endif
+                req_layer->failedTiming(src_port, clockEdge(Cycles(1)));
                 return false;
             }
         }
@@ -660,12 +828,31 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
                 src_port->name(), pkt->print());
 
         // update the layer state and schedule an idle event
-        reqLayers[mem_side_port_id]->failedTiming(src_port,
-                                                clockEdge(Cycles(1)));
+#if GEM5_ENABLE_MATRIX
+        if (store_layers) {
+            store_layers->waitingForPeer = req_layer;
+            store_layers->putNeedsRetry = !req_layer;
+            if (transfer == StoreTransfer::Issue)
+                matrixTransactionStats->bufferedStoreIssueRetries++;
+        }
+#endif
+        if (req_layer) {
+            req_layer->failedTiming(src_port, clockEdge(Cycles(1)));
+        }
     } else {
 #if GEM5_ENABLE_MATRIX
         if (matrixTransactions) {
             matrixAccepted(pkt, matrix_track_response);
+            if (transfer == StoreTransfer::Buffer) {
+                matrixTransactionStats->bufferedStores++;
+                DPRINTF(CoherentXBar, "StoreC buffered data addr=%#x\n", addr);
+            } else if (transfer == StoreTransfer::ProbeData) {
+                matrixTransactionStats->bufferedStoreReturns++;
+                DPRINTF(CoherentXBar, "StoreC dirty return addr=%#x\n", addr);
+            } else if (transfer == StoreTransfer::Issue) {
+                matrixTransactionStats->bufferedStoreIssues++;
+                DPRINTF(CoherentXBar, "StoreC L2 issue addr=%#x\n", addr);
+            }
         }
 #endif
         // express snoops currently bypass the crossbar state entirely
@@ -695,13 +882,21 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
             }
 
             // update the layer state and schedule an idle event
-            reqLayers[mem_side_port_id]->succeededTiming(packetFinishTime);
+            if (req_layer) {
+                req_layer->succeededTiming(packetFinishTime);
+            }
         }
 
         // stats updates only consider packets that were successfully sent
-        pktCount[cpu_side_port_id][mem_side_port_id]++;
-        pktSize[cpu_side_port_id][mem_side_port_id] += pkt_size;
-        transDist[pkt_cmd]++;
+        // A local issue uses the ingress transfer already counted at admission.
+#if GEM5_ENABLE_MATRIX
+        if (transfer != StoreTransfer::Issue)
+#endif
+        {
+            pktCount[cpu_side_port_id][mem_side_port_id]++;
+            pktSize[cpu_side_port_id][mem_side_port_id] += pkt_size;
+            transDist[pkt_cmd]++;
+        }
 
         if (is_express_snoop) {
             snoops++;
@@ -781,6 +976,26 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
         // where both the request and the write packet have to cross
         // the destination xbar before the response is sent.)
         Tick response_time = clockEdge() + pkt->headerDelay;
+#if GEM5_ENABLE_MATRIX
+        if (transfer == StoreTransfer::Buffer ||
+            transfer == StoreTransfer::ProbeData) {
+            const auto *txn = matrixTransactions->transaction(
+                {rsp_pkt->getAddr(), rsp_pkt->isSecure()});
+            response_time = std::max({response_time, txn->storeDataReady,
+                                      packetFinishTime});
+            // This permission response belongs to the POU. The Matrix port
+            // receives only its original data packet's final WriteResp.
+            auto *data = txn->storePacket;
+            schedule(new EventFunctionWrapper(
+                [this, rsp_pkt, data, mem_side_port_id] {
+                    matrixResponseDelivered(rsp_pkt->req);
+                    delete rsp_pkt;
+                    matrixStoreLayers[mem_side_port_id].ready.push_back(data);
+                    scheduleBufferedStore(mem_side_port_id);
+                }, name() + ".storePermission", true), response_time);
+            return success;
+        }
+#endif
         rsp_pkt->headerDelay = 0;
 
         cpuSidePorts[rsp_port_id]->schedTimingResp(rsp_pkt, response_time);
@@ -1103,7 +1318,21 @@ CoherentXBar::recvReqRetry(PortID mem_side_port_id)
     // responses and snoop responses never block on forwarding them,
     // so the retry will always be coming from a port to which we
     // tried to forward a request
-    reqLayers[mem_side_port_id]->recvRetry();
+    auto *layer = reqLayers[mem_side_port_id];
+#if GEM5_ENABLE_MATRIX
+    if (matrixTransactions) {
+        auto &lanes = matrixStoreLayers[mem_side_port_id];
+        assert(lanes.waitingForPeer || lanes.putNeedsRetry);
+        layer = std::exchange(lanes.waitingForPeer, nullptr);
+        lanes.putNeedsRetry = false;
+        if (!matrixRetryEvent->scheduled()) {
+            schedule(*matrixRetryEvent, clockEdge(Cycles(1)));
+        }
+    }
+#endif
+    if (layer) {
+        layer->recvRetry();
+    }
 }
 
 Tick

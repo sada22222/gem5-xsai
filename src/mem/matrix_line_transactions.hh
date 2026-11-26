@@ -6,10 +6,15 @@
 #include <map>
 #include <utility>
 
+namespace gem5
+{
+class Packet;
+}
+
 namespace gem5::matrix
 {
 
-/** Bounded ordering state only; cache data and permissions remain in Cache. */
+/** Bounded line ownership and in-flight writes. Cache owns coherent data. */
 class LineTransactionTable
 {
   public:
@@ -26,6 +31,8 @@ class LineTransactionTable
         bool prepared = false;
         bool accessed = false;
         uint64_t cleanPacketId;
+        uint64_t storeDataReady = 0;
+        Packet *storePacket = nullptr;
     };
     struct Flight
     {
@@ -93,6 +100,7 @@ class LineTransactionTable
                 txn.prepared = true;
             } else {
                 txn.accessed = true;
+                txn.storePacket = nullptr;
             }
         }
     }
@@ -125,6 +133,15 @@ class LineTransactionTable
     {
         auto it = active.find(key);
         return it == active.end() ? nullptr : &it->second;
+    }
+    const auto &transactions() const { return active; }
+    bool canTrackRequest() const { return flights.size() < maxRequests; }
+    void bufferStore(Key key, Packet *data, uint64_t ready)
+    {
+        auto &txn = active.at(key);
+        assert(txn.kind == Kind::Store && !txn.storePacket && !txn.accessed);
+        txn.storePacket = data;
+        txn.storeDataReady = ready;
     }
     const Flight *flight(const void *request) const
     {

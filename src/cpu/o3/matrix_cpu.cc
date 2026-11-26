@@ -985,13 +985,9 @@ MatrixMemPort::buildPacket(const Request &request, uint64_t transaction_id,
                            bool continuation)
 {
     const bool prepare = request.isStore && !rmwAcquire && !continuation;
-    gem5::Request::Flags flags = gem5::Request::PHYSICAL;
-    if (prepare) {
-        flags.set(gem5::Request::CLEAN | gem5::Request::INVALIDATE |
-                  gem5::Request::DST_POU);
-    }
     auto req = std::make_shared<gem5::Request>(
-        request.paddr, request.packetSize, flags, cpu->dataRequestorId());
+        request.paddr, request.packetSize, gem5::Request::PHYSICAL,
+        cpu->dataRequestorId());
     req->taskId(cpu->taskId());
     if (request.contextId != InvalidContextID) {
         req->setContext(request.contextId);
@@ -1013,12 +1009,13 @@ MatrixMemPort::buildPacket(const Request &request, uint64_t transaction_id,
         }
         req->setXsMetadata(metadata);
     }
-    if (request.isStore && !prepare) {
+    if (request.isStore) {
         assert(request.packetSize <= request.data.size());
+        // The POU sees the original payload and mask before starting a probe.
         auto enabled = byteEnableFromMask(request.byteMask, request.packetSize);
         static bool injected = false;
         const char *fault = std::getenv("GEM5_MATRIX_TEST_FAULT");
-        if (!injected && continuation && fault &&
+        if (!injected && fault &&
             std::strcmp(fault, "store-mask") == 0) {
             for (unsigned i = 0; i < enabled.size(); ++i) {
                 if (enabled[i]) {
@@ -1033,21 +1030,19 @@ MatrixMemPort::buildPacket(const Request &request, uint64_t transaction_id,
         }
         req->setByteEnable(enabled);
     }
-    auto *pkt = new Packet(req, prepare ? MemCmd::CleanInvalidReq :
-        (request.isStore ? MemCmd::WriteReq : MemCmd::ReadReq));
-    if (!prepare) {
-        auto *data = new uint8_t[request.packetSize];
-        if (request.isStore) {
-            std::memcpy(data, request.data.data(), request.packetSize);
-        } else {
-            std::memset(data, 0, request.packetSize);
-        }
-        pkt->dataDynamic(data);
+    auto *pkt = new Packet(req, request.isStore ? MemCmd::WriteReq :
+                                                 MemCmd::ReadReq);
+    auto *data = new uint8_t[request.packetSize];
+    if (request.isStore) {
+        std::memcpy(data, request.data.data(), request.packetSize);
+    } else {
+        std::memset(data, 0, request.packetSize);
     }
+    pkt->dataDynamic(data);
     pkt->senderState = new SenderState(request, transaction_id, continuation);
     static bool data_injected = false;
     const char *fault = std::getenv("GEM5_MATRIX_TEST_FAULT");
-    if (!data_injected && request.isStore && continuation && fault &&
+    if (!data_injected && request.isStore && fault &&
         std::strcmp(fault, "store-data") == 0) {
         for (unsigned byte = 0; byte < request.packetSize; ++byte) {
             if (!request.byteMask || (request.byteMask & (uint64_t(1) << byte))) {

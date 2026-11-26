@@ -176,7 +176,7 @@ native geometry and required reference exports before copying DUT state.
 For fault injection, set `GEM5_MATRIX_TEST_FAULT` to `mma`, `store-mask`, or
 `store-data` when running a workload that exercises the corresponding path.
 The MMA fault flips an actual output bit before writeback and snapshot
-capture. The mask fault corrupts a continuation request's actual byte enable.
+capture. The mask fault clears an enabled byte on an outgoing StoreC packet.
 The data fault flips an enabled byte in the real packet after sender-state
 construction. Verification must check that the matching Matrix mismatch is
 reported; an unrelated nonzero exit does not establish fault detection.
