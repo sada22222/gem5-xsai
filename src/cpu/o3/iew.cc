@@ -2186,8 +2186,9 @@ IEW::dispatchInstFromRename(ThreadID tid, unsigned max_insts,
 #endif
 
         // Check LSQ if inst is LD/ST
-        if ((inst->isAtomic() && ldstQueue.sqFull(tid)) || (inst->isLoad() && ldstQueue.lqFull(tid)) ||
-            (inst->isStore() && ldstQueue.sqFull(tid))) {
+        if (((inst->isAtomic() || inst->isStore()) &&
+             !ldstQueue.canInsertStore(inst)) ||
+            (inst->isLoad() && ldstQueue.lqFull(tid))) {
             if (auto *dip = cpu->getDip()) {
                 dip->block(inst, inst->isLoad() ? Dip::LDQ : Dip::STQ);
             }
@@ -2588,9 +2589,9 @@ IEW::dispatchInstFromDispQue()
             }
 
             // Check LSQ if inst is LD/ST
-            if ((inst->isAtomic() && ldstQueue.sqFull(tid)) ||
-                (inst->isLoad() && ldstQueue.lqFull(tid)) ||
-                (inst->isStore() && ldstQueue.sqFull(tid))) {
+            if (((inst->isAtomic() || inst->isStore()) &&
+                 !ldstQueue.canInsertStore(inst)) ||
+                (inst->isLoad() && ldstQueue.lqFull(tid))) {
                 if (cpu->getTea() && (inst->isStore() || inst->isAtomic()) &&
                     (rob->isEmpty(tid) || rob->readHeadInst(tid) == inst)) {
                     inst->teaSetEvent(TeaEvent::DR_SQ);
@@ -3599,7 +3600,7 @@ IEW::checkDispatchStall(ThreadID tid, int dq_stall, const DynInstPtr &dispatch_i
             return dqTypeToReason(static_cast<DQType>(dq_stall));
         }
 
-        if (dispatch_inst->isStore() && !ldstQueue.sqFull()) {
+        if (dispatch_inst->isStore() && ldstQueue.canInsertStore(dispatch_inst)) {
             // store cannot be dispatched while sq is not full
             return StallReason::MemDQBandwidth;
         }
@@ -3634,7 +3635,7 @@ IEW::checkDispatchStall(ThreadID tid, int dq_stall, const DynInstPtr &dispatch_i
             }
             return checkLSQStall(tid, true);
         } else if ((head_inst->isStore() || head_inst->isAtomic()) &&
-                   ldstQueue.sqFull(tid)) {
+                   !ldstQueue.canInsertStore(head_inst)) {
             if (ldstQueue.sqEmpty(tid)) {
                 return StallReason::InstNotReady;
             }

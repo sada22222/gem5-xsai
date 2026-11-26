@@ -1589,6 +1589,13 @@ LSQ::insertLoad(const DynInstPtr &load_inst)
     thread[tid].insertLoad(load_inst);
 }
 
+bool
+LSQ::canInsertStore(const DynInstPtr &inst) const
+{
+    const ThreadID tid = inst->threadNumber;
+    return logicalFreeStoreEntries(tid) >= thread[tid].storeFlowSlots(inst);
+}
+
 void
 LSQ::insertStore(const DynInstPtr &store_inst)
 {

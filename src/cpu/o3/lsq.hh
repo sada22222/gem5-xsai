@@ -1013,9 +1013,9 @@ class LSQ
 
     bool anyStoreNotExecute();
 
-    /** Returns the total number of stores in the store queue. */
+    /** Returns the total number of occupied store queue slots. */
     int numStores() const;
-    /** Returns the total number of stores for a single thread. */
+    /** Returns the number of occupied store queue slots for a thread. */
     int numStores(ThreadID tid) const;
 
     /** Returns the total number of entries in the RAR queue. */
@@ -1080,6 +1080,7 @@ class LSQ
     bool sqFull();
     /** Returns if the SQ of a given thread is full. */
     bool sqFull(ThreadID tid);
+    bool canInsertStore(const DynInstPtr &inst) const;
 
     /** Returns whether the head instruction of sq has completed*/
     const DynInstPtr& getLSQHeadInst(ThreadID tid, bool isLoad);

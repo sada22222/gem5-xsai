@@ -44,6 +44,7 @@
 
 #include "arch/generic/debugfaults.hh"
 #include "arch/riscv/faults.hh"
+#include "arch/riscv/types.hh"
 #include "base/logging.hh"
 #include "base/str.hh"
 #include "base/trace.hh"
@@ -564,6 +565,8 @@ void
 LSQUnit::resetState()
 {
     storesToWB = 0;
+    assert(storeQueue.empty() && firstStoreFlow == nextStoreFlow);
+    firstStoreFlow = nextStoreFlow = 0;
 
     // hardware transactional memory
     // nesting depth
@@ -649,6 +652,10 @@ LSQUnit::LSQUnitStats::LSQUnitStats(statistics::Group *parent,
       ADD_STAT(sbufferFull, statistics::units::Count::get(), "blocked cycle"),
       ADD_STAT(sbufferBankStalls, statistics::units::Count::get(),
                "Offered SQ flows rejected by the selected store-buffer bank"),
+      ADD_STAT(vectorStoreFlows, statistics::units::Count::get(),
+               "Unit-stride vector SQ flows accepted by the store buffer"),
+      ADD_STAT(inactiveVectorStoreFlows, statistics::units::Count::get(),
+               "Accepted vector SQ flows without enabled bytes"),
       ADD_STAT(sbufferMerge, statistics::units::Count::get(),
                "Number of stores merged into an existing store buffer line"),
       ADD_STAT(sbufferNewline, statistics::units::Count::get(),
@@ -769,6 +776,7 @@ LSQUnit::drainSanityCheck() const
         assert(!loadQueue[i].valid());
 
     assert(storesToWB == 0);
+    assert(firstStoreFlow == nextStoreFlow);
     assert(addrOrDataReadyNums == 0);
     assert(!retryPkt);
 }
@@ -855,12 +863,31 @@ LSQUnit::insertLoad(const DynInstPtr &load_inst)
     }
 }
 
+unsigned
+LSQUnit::storeFlowSlots(const DynInstPtr &inst) const
+{
+    if (countVectorStoreFlows && physicalSQEntries >= 2 &&
+        lsq->logicalMaxStoreEntries(lsqID) >= 2) {
+        switch (inst->opClass()) {
+          case VectorUnitStrideStoreOp:
+          case VectorUnitStrideMaskStoreOp:
+          case VectorWholeRegisterStoreOp:
+            // Dispatch cannot yet tell whether a 16-byte slice will straddle
+            // two aligned beats. Both SQ slots are reserved until dequeue.
+            return 2;
+          default:
+            break;
+        }
+    }
+    return 1;
+}
+
 void
 LSQUnit::insertStore(const DynInstPtr& store_inst)
 {
     // Make sure it is not full before inserting an instruction.
-    assert(!storeQueue.full());
-    assert(storeQueue.size() < storeQueue.capacity());
+    const unsigned slots = storeFlowSlots(store_inst);
+    assert(numFreeStoreEntries() >= slots);
 
     DPRINTF(LSQUnit, "Inserting store PC %s, idx:%i [sn:%lli]\n",
             store_inst->pcState(), storeQueue.tail(), store_inst->seqNum);
@@ -874,6 +901,8 @@ LSQUnit::insertStore(const DynInstPtr& store_inst)
     store_inst->lqIt = loadQueue.end();
 
     storeQueue.back().set(store_inst);
+    nextStoreFlow += slots;
+    storeQueue.back().flowEnd = nextStoreFlow;
 }
 
 LSQUnit::LSQRequest *
@@ -959,12 +988,9 @@ LSQUnit::numFreeLoadEntries()
 }
 
 unsigned
-LSQUnit::numFreeStoreEntries()
+LSQUnit::numFreeStoreEntries() const
 {
-        DPRINTF(LSQUnit, "SQ size: %d, #stores occupied: %d\n",
-                storeQueue.capacity(), storeQueue.size());
-        return storeQueue.capacity() - storeQueue.size();
-
+    return storeQueue.capacity() - numStores();
 }
 
 unsigned
@@ -1355,7 +1381,7 @@ LSQUnit::storeQueueWriteReady(const DynInstPtr &inst) const
     assert(store_idx >= storeQueue.head());
     assert(physicalSQEntries <= storeQueue.capacity());
 
-    return store_idx - storeQueue.head() < physicalSQEntries;
+    return storeQueue[store_idx].flowEnd - firstStoreFlow <= physicalSQEntries;
 }
 
 void
@@ -2463,6 +2489,12 @@ LSQUnit::countStoreBufferOffloadableEntries(uint32_t max_entries) const
            store_wb_it->valid() &&
            store_wb_it->canWB()) {
 
+        const unsigned flows = storeFlowSlots(store_wb_it->instruction());
+        if (flows == 2) {
+            count += flows - store_wb_it->servicedFlows;
+            ++store_wb_it;
+            continue;
+        }
         if (store_wb_it->size() == 0 ||
             store_wb_it->instruction()->isDataPrefetch()) {
             ++store_wb_it;
@@ -2480,6 +2512,60 @@ LSQUnit::countStoreBufferOffloadableEntries(uint32_t max_entries) const
     return std::min(count, max_entries);
 }
 
+bool
+LSQUnit::offloadVectorStoreFlow(SQEntry &entry)
+{
+    // A VLENB slice spans at most two aligned data beats. Apply the mask
+    // after translation so that an inactive half never accesses a page.
+    const auto *request = entry.request();
+    std::optional<Addr> line;
+    Addr vaddr = 0, paddr = 0;
+    unsigned bytes = 0, offset = 0;
+    std::vector<bool> mask;
+    if (entry.size()) {
+        constexpr unsigned beat = RiscvISA::VLENB;
+        assert(entry.size() <= beat);
+        const Addr start = request->_addr;
+        const Addr base = (start & ~(Addr(beat) - 1)) +
+                          entry.servicedFlows * beat;
+        vaddr = std::max(start, base);
+        const Addr end = std::min(start + entry.size(), base + beat);
+        if (vaddr < end) {
+            for (const auto &part : request->_reqs) {
+                const Addr part_start = part->getVaddr();
+                if (vaddr < part_start || vaddr >= part_start + part->getSize())
+                    continue;
+                assert(end <= part_start + part->getSize());
+                const unsigned pos = vaddr - part_start;
+                bytes = end - vaddr;
+                const auto &enabled = part->getByteEnable();
+                mask.assign(enabled.begin() + pos, enabled.begin() + pos + bytes);
+                if (std::any_of(mask.begin(), mask.end(), [](bool b) { return b; })) {
+                    paddr = part->getPaddr() + pos;
+                    line = paddr & cacheBlockMask;
+                    offset = vaddr - start;
+                }
+                break;
+            }
+        }
+    }
+    if (line)
+        *line |= lsqID;
+    if (!lsq->getStoreBuffer().offerLane(line)) {
+        ++stats.sbufferBankStalls;
+        return false;
+    }
+    if (line && !insertStoreBuffer(vaddr, paddr,
+            reinterpret_cast<uint8_t *>(entry.data()) + offset, bytes, mask,
+            entry.instruction()->seqNum))
+        return false;
+    if (!line)
+        ++stats.inactiveVectorStoreFlows;
+    ++stats.vectorStoreFlows;
+    ++entry.servicedFlows;
+    return true;
+}
+
 void
 LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_fail)
 {
@@ -2493,6 +2579,28 @@ LSQUnit::offloadToStoreBuffer(uint32_t max_entries, std::vector<bool>& offload_f
            storeWBIt->valid() &&
            storeWBIt->canWB()) {
 
+        if (storeFlowSlots(storeWBIt->instruction()) == 2 &&
+            (!storeWBIt->size() ||
+             !(storeWBIt->request()->mainReq()->isStrictlyOrdered() ||
+               storeWBIt->request()->mainReq()->isRelease() ||
+               storeWBIt->request()->mainReq()->isLocalAccess()))) {
+            if (accepted_entries >= max_entries)
+                break;
+            if (!offloadVectorStoreFlow(*storeWBIt)) {
+                offload_fail[lsqID] = true;
+                break;
+            }
+            ++accepted_entries;
+            if (storeWBIt->servicedFlows == 2) {
+                completeStore(storeWBIt, storeWBIt->size() != 0);
+                ++storeWBIt;
+            } else if (storeWBIt == storeQueue.begin()) {
+                ++firstStoreFlow;
+                ++lastClockSQPopEntries;
+                iewStage->updateLSQNextCycle = true;
+            }
+            continue;
+        }
         if (storeWBIt->size() == 0) {
             completeStore(storeWBIt);
             storeWBIt++;
@@ -2841,10 +2949,12 @@ LSQUnit::squash(const InstSeqNum &squashed_num)
         // Must delete request now that it wasn't handed off to
         // memory.  This is quite ugly.  @todo: Figure out the proper
         // place to really handle request deletes.
+        const uint64_t old_end = nextStoreFlow;
         storeQueue.back().clear();
-
         storeQueue.pop_back();
-        lastClockSQPopEntries++;
+        nextStoreFlow = storeQueue.empty() ? firstStoreFlow :
+                                             storeQueue.back().flowEnd;
+        lastClockSQPopEntries += old_end - nextStoreFlow;
         ++stats.squashedStores;
     }
 
@@ -3093,11 +3203,12 @@ LSQUnit::completeStore(typename StoreQueue::iterator store_idx, bool from_sbuffe
     if (store_idx == storeQueue.begin()) {
         do {
             recordAddrOrDataDequeue(storeQueue.front().instruction());
+            const uint64_t end = storeQueue.front().flowEnd;
+            lastClockSQPopEntries += end - firstStoreFlow;
+            firstStoreFlow = end;
             storeQueue.front().clear();
             storeQueue.pop_front();
-            lastClockSQPopEntries++;
-        } while (storeQueue.front().completed() &&
-                 !storeQueue.empty());
+        } while (!storeQueue.empty() && storeQueue.front().completed());
 
         iewStage->updateLSQNextCycle = true;
     }

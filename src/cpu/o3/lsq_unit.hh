@@ -195,6 +195,9 @@ class LSQUnit
         bool _stdFinish = false;
 
       public:
+        // End of this store's reservation in the physical flow-slot sequence.
+        uint64_t flowEnd = 0;
+        unsigned servicedFlows = 0;
         static constexpr size_t DataSize = sizeof(_data);
         /** Constructs an empty store queue entry. */
         SQEntry()
@@ -211,6 +214,7 @@ class LSQUnit
             _canWB = _completed = _committed = _isAllZeros = false;
             _addrReady = _dataReady = _staFinish = _stdFinish = false;
             _addrOrDataReadyCounted = false;
+            servicedFlows = 0;
         }
 
         void setStatus(SplitStoreStatus status);
@@ -397,12 +401,13 @@ class LSQUnit
     bool insertStoreBuffer(Addr vaddr, Addr paddr, uint8_t* datas,
                            uint64_t size, const std::vector<bool>& mask,
                            InstSeqNum store_seq);
+    bool offloadVectorStoreFlow(SQEntry &entry);
 
     bool storeBufferEmpty() { return lsq->storeBufferEmpty(); }
     bool storeBufferEmpty(ThreadID tid) { return lsq->storeBufferEmpty(tid); }
     bool storeBufferSQWillFull() const
     {
-        return storeQueue.size() > sqFullUpperLimit;
+        return numStores() > sqFullUpperLimit;
     }
     void recordStoreBufferBlockedByCache() { ++stats.blockedByCache; }
 
@@ -434,7 +439,8 @@ class LSQUnit
     unsigned numFreeLoadEntries();
 
     /** Returns the number of free SQ entries. */
-    unsigned numFreeStoreEntries();
+    unsigned numFreeStoreEntries() const;
+    unsigned storeFlowSlots(const DynInstPtr &inst) const;
 
     /** Returns the number of Poped LQ entries in LAST CLOCK. */
     unsigned getAndResetLastClockLQPopEntries();
@@ -445,8 +451,8 @@ class LSQUnit
     /** Returns the number of loads in the LQ. */
     int numLoads() const { return loadQueue.size(); }
 
-    /** Returns the number of stores in the SQ. */
-    int numStores() const { return storeQueue.size(); }
+    /** SQ occupancy in flow slots, including reserved vector halves. */
+    int numStores() const { return nextStoreFlow - firstStoreFlow; }
 
     /** Returns the number of entries in the per-thread RAR queue. */
     int numRAREntries() const { return RARQueue.size(); }
@@ -480,7 +486,7 @@ class LSQUnit
     bool lqFull() { return loadQueue.full(); }
 
     /** Returns if the SQ is full. */
-    bool sqFull() { return storeQueue.full(); }
+    bool sqFull() const { return numFreeStoreEntries() == 0; }
 
     /** Returns if the LQ is empty. */
     bool lqEmpty() const { return loadQueue.size() == 0; }
@@ -755,7 +761,11 @@ class LSQUnit
      */
     unsigned depCheckShift;
 
+    // Functional queue indices still identify one store uop. The flow interval
+    // tracks its timing capacity independently, including across virtual-SQ replay.
     bool countVectorStoreFlows = false;
+    uint64_t firstStoreFlow = 0;
+    uint64_t nextStoreFlow = 0;
 
     /** Number of maximum physical SQ entries that can hold address/data. */
     const unsigned physicalSQEntries;
@@ -926,6 +936,8 @@ class LSQUnit
 
         statistics::Scalar sbufferFull;
         statistics::Scalar sbufferBankStalls;
+        statistics::Scalar vectorStoreFlows;
+        statistics::Scalar inactiveVectorStoreFlows;
 
         /** Store-buffer line management counters. */
         statistics::Scalar sbufferMerge;
