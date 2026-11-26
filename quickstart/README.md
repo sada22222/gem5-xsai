@@ -29,4 +29,4 @@ DRAMsim3 来自 `umd-memsys/DRAMsim3` 的 `29817593b338`。包内镜像和参考
     '--param=system.l2_wrappers[0].prefetcher.enable_cdp=False'
 ```
 
-本快照包含单核写缓冲区的两项诊断改动，分别是写队列占用的采样时机和选中缓存行当拍的合并。原 timing 工作区在上述 FlashAttention 配置下测得计时区每次调用为 146,203 拍、104,217 条指令，Matrix 检查完成 216 项。该结果使用单核单线程、seed 1 和 DRAMsim3。
+本快照包含单核写缓冲区的两项诊断改动，分别是写队列占用的采样时机和选中缓存行当拍的合并。本集成分支用上述 FlashAttention 配置和 PR 的 Matrix REF `af9d4ce51fc2` 实测每次调用为 146,210 拍、104,217 条指令，Matrix 检查完成 216 项。相同镜像、REF、DDR 和 seed 1 下，原 timing 源码快照重建后为 148,949 拍、104,217 条指令。
