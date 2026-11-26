@@ -1,9 +1,8 @@
 # Matrix GEMM difftest
 
 This work adds synchronous instruction-level Matrix checking to the KMHV2
-full-system preset. Validation results and binary provenance are recorded in
-`build/matrix-difftest-20261020/`; the final report in that directory is the
-acceptance record. A successful build or an available NEMU export alone does
+full-system preset. The original timing implementation recorded its results and binary provenance in
+`build/matrix-difftest-20261020/`; the final report there covers that revision. A successful build or an available NEMU export alone does
 not establish a difftest pass.
 
 ## Architectural configuration and instruction identity
@@ -141,14 +140,14 @@ O3 CPU switching retain the backend's existing explicit prohibition.
 
 Run from the GEM5 checkout with a separately prepared raw Matrix workload
 image and a compatible external NEMU shared library. See the
-[Matrix README](../src/matrix/README.md) for reference configuration,
-standalone NEMU execution, and the GEM5 entry point:
+[Matrix README](xsai/README.md) for reference configuration,
+the pinned REF, and the GEM5 entry point:
 
 ```bash
-scons build/RISCV/gem5.opt --gold-linker -j32
+scons build/RISCV_MATRIX/gem5.opt --default=RISCV --enable-matrix --linker=gold -j32
 
 MATRIX_REF_SO=/absolute/path/to/riscv64-nemu-interpreter-so
-./build/RISCV/gem5.opt --outdir=build/matrix-difftest-run \
+./build/RISCV_MATRIX/gem5.opt --outdir=build/matrix-difftest-run \
   configs/example/kmhv2_matrix.py \
   --raw-cpt --generic-rv-cpt=/path/to/matrix-workload.bin \
   --difftest-ref-so="$MATRIX_REF_SO" \
@@ -157,7 +156,7 @@ MATRIX_REF_SO=/absolute/path/to/riscv64-nemu-interpreter-so
   --abs-max-tick=100000000000
 ```
 
-Matrix support is compiled into RISC-V builds. The Matrix runtime preset
+The build enables Matrix with `--enable-matrix`. The Matrix runtime preset
 enables the backend, memory port, and Matrix L2 resources. Ordinary
 scalar/vector presets keep the Matrix runtime path disabled.
 
