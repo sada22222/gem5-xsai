@@ -206,10 +206,14 @@ def configure_xsai_matrix_cpu(cpu, *, vector_banks=False):
 
     # The speculative FMUL wakeup assumes a three-cycle producer.
     cpu.scheduler.enableFpSpecWakeup = False
-    # The XSAI scalar multiplier takes four cycles in the October model.
+    cpu.floatCmpWritebackNextCycle = True
     for op in cpu.scheduler.descendants():
-        if isinstance(op, OpDesc) and str(op.opClass) == 'FloatMult':
-            op.opLat = 4
+        if isinstance(op, OpDesc):
+            if str(op.opClass) == 'FloatMult':
+                op.opLat = 4
+            elif str(op.opClass) == 'FloatCmp':
+                # FALU bypasses one cycle after FU entry (opLat includes entry).
+                op.opLat = 2
 
     # Match the declared XSAI Matrix IQ and RF topology on the KMHV2 base.
     # Each output retains its own FU: MSET/Release and MMA/Marith are pairs

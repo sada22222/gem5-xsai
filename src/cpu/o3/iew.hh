@@ -584,6 +584,7 @@ class IEW
 
     /** Writeback width. */
     unsigned wbWidth;
+    const bool floatCmpWritebackNextCycle;
 
     /** Extra delay after vector memory completion before IEW writeback. */
     const Cycles vectorMemCompletionDelay;
