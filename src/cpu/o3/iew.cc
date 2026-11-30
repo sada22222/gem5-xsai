@@ -118,7 +118,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       wbCycle(0),
       iewToCommitDelay(params.iewToCommitDelay),
       wbWidth(params.wbWidth),
-      floatCmpWritebackNextCycle(params.floatCmpWritebackNextCycle),
       vectorMemCompletionDelay(params.vectorMemCompletionDelay),
       vectorArithCompletionDelay(params.vectorArithCompletionDelay),
       vectorMemResultToWritebackDelay(params.vectorMemResultToWritebackDelay),
@@ -149,8 +148,6 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
                   dispWidth.front() != renameWidth),
                  "The shared dispatch register must hold one rename group");
     }
-    fatal_if(floatCmpWritebackNextCycle && params.forwardComSize == 0,
-             "FP compare writeback requires a future IEW queue slot");
     if (wbWidth > MaxWidth)
         fatal("wbWidth (%d) is larger than compiled limit (%d),\n"
              "\tincrease MaxWidth in src/cpu/o3/limits.hh\n",
@@ -1673,10 +1670,7 @@ IEW::enqueueWritebackNow(const DynInstPtr& inst, bool bypass_ready)
     // before tick() resets the stage cursors. Derive the append position from
     // the current frame so every producer maintains a dense prefix, including
     // when delayed vector completions spilled into future frames.
-    // A scalar FALU result can bypass before it reaches the register file.
-    wbCycle = floatCmpWritebackNextCycle && inst->opClass() == FloatCmpOp &&
-              inst->isExecuted() && !inst->isSquashed() &&
-              inst->getFault() == NoFault ? 1 : 0;
+    wbCycle = 0;
     while ((*iewQueue)[wbCycle].size == wbWidth) {
         ++wbCycle;
     }

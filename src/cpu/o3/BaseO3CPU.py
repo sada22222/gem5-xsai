@@ -264,8 +264,6 @@ class BaseO3CPU(BaseCPU):
         "Input holding entries per shared vector divider; target supports 0 or 1")
     vectorArithCompletionDelay = Param.Cycles(0,
         "Extra delay from vector arithmetic completion to IEW writeback")
-    floatCmpWritebackNextCycle = Param.Bool(False,
-        "Make scalar FP comparison writeback eligible one cycle after bypass")
     vectorMemResultToWritebackDelay = Param.Cycles(0,
         "Vector memory result/bypass-ready to writeback-eligible delay")
     vectorArithResultToWritebackDelay = Param.Cycles(0,
