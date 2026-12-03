@@ -527,7 +527,7 @@ class IEW
     bool hasVectorMerge(InstSeqNum sequence) const
     { return vectorMergeBuffer.contains(sequence); }
     unsigned vectorMergeFree(bool load) const
-    { return vectorMergeBufferEntries - vectorMergeBuffer.occupancy(load); }
+    { return vectorMergeBuffer.freeCount(load); }
     /** Instruction queue. */
     InstructionQueue instQueue;
 

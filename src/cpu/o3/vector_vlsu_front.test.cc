@@ -4,6 +4,39 @@
 
 namespace gem5::o3
 {
+TEST(VectorVlsuFront, SplitCreditWaitsForS1AndRetriesWithoutLosingTheLane)
+{
+    VectorVlsuFront<unsigned> front(8, 8, 2, 1);
+    ASSERT_TRUE(front.reserve(1, 0, true, 1, 0, true));
+    ASSERT_TRUE(front.reserve(2, 0, true, 2, 0, false));
+    ASSERT_TRUE(front.arrive(1, 2));
+    ASSERT_TRUE(front.arrive(2, 2));
+    unsigned grants = 0;
+    auto step = [&](unsigned cycle) {
+        front.advanceLoadStages(cycle, cycle + 1, cycle + 2,
+            [&](unsigned sn) { return sn == 1 || cycle >= 3; },
+            [&](unsigned sn) {
+                if (sn == 1 && cycle < 4)
+                    return false;
+                ++grants;
+                return true;
+            });
+    };
+    auto take = [&](unsigned cycle) {
+        return front.takeReady(true, cycle, [](unsigned) { return true; }, true);
+    };
+    step(2);
+    step(3);
+    EXPECT_EQ(grants, 0);
+    EXPECT_FALSE(take(3));
+    step(4);
+    EXPECT_EQ(grants, 2);
+    EXPECT_FALSE(take(5));
+    EXPECT_EQ(take(6), 1);
+    EXPECT_EQ(take(6), 2);
+    EXPECT_TRUE(front.empty());
+}
+
 TEST(VectorVlsuFront, OneSharedGrantWidthAcrossDirectionsAndIqs)
 {
     VectorVlsuFront<unsigned> front(8, 8, 2, 1);

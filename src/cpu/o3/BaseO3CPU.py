@@ -217,6 +217,8 @@ class BaseO3CPU(BaseCPU):
         "Complete ordinary data fences after registered store-drain feedback")
     vectorIqStagedEnqueue = Param.Bool(False,
         "Model enqueue and simple entries in the XSAI fixed vector banks")
+    vectorLoadMergeAtSplit = Param.Bool(False,
+        "Check load watermark at split input and allocate at split S1")
     enableVectorVlsuFrontend = Param.Bool(False,
         "Enable shared first-admission VLSU lanes and bounded split staging")
     vectorVlsuIssueWidth = Param.Unsigned(2,

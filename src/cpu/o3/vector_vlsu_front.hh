@@ -91,6 +91,7 @@ class VectorVlsuFront
         unsigned lane;
         std::optional<uint64_t> ready;
         uint64_t generation;
+        unsigned splitStage = 0;
     };
 
   private:
@@ -198,14 +199,44 @@ class VectorVlsuFront
         return true;
     }
 
+    template<class InputReady, class Allocate>
+    void advanceLoadStages(uint64_t now, uint64_t next, uint64_t native,
+                           InputReady inputReady, Allocate allocate)
+    {
+        for (unsigned lane = 0; lane < width; ++lane) {
+            Entry *s0 = nullptr;
+            Entry *s1 = nullptr;
+            for (auto &[sn, e] : entries) {
+                if (!e.load || e.lane != lane || !e.ready || *e.ready > now)
+                    continue;
+                if (e.splitStage == 1 && (!s1 || sn < s1->sequence))
+                    s1 = &e;
+                if (e.splitStage == 0 && inputReady(e.item) &&
+                    (!s0 || sn < s0->sequence))
+                    s0 = &e;
+            }
+            if (s1) {
+                if (!allocate(s1->item))
+                    continue;
+                s1->splitStage = 2;
+                s1->ready = native;
+            }
+            if (s0) {
+                s0->splitStage = 1;
+                s0->ready = next;
+            }
+        }
+    }
+
     template<class Eligible>
     std::optional<Item>
-    takeReady(bool load, uint64_t now, Eligible eligible)
+    takeReady(bool load, uint64_t now, Eligible eligible, bool afterSplit = false)
     {
         auto best = entries.end();
         for (auto it = entries.begin(); it != entries.end(); ++it) {
             const auto &e = it->second;
-            if (e.load != load || !e.ready || *e.ready > now || !eligible(e.item))
+            if (e.load != load || (afterSplit && e.splitStage != 2) ||
+                !e.ready || *e.ready > now || !eligible(e.item))
                 continue;
             if (best == entries.end() || e.sequence < best->second.sequence)
                 best = it;

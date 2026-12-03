@@ -5,6 +5,27 @@
 namespace gem5::o3
 {
 
+TEST(VectorMerge, RegisteredLoadCreditsReturnOncePerBankAndSurviveSquash)
+{
+    VectorMergeQueue<unsigned> queue(4, 1, 2);
+    for (unsigned sn = 0; sn < 4; ++sn)
+        ASSERT_TRUE(queue.admit(sn, true, sn, true));
+    EXPECT_EQ(queue.removeIf([](unsigned sn) { return sn % 2 == 0; }), 2);
+    ASSERT_TRUE(queue.complete(1, 10));
+    EXPECT_EQ(queue.popReady(true, 10), 1);
+    EXPECT_EQ(queue.freeCount(true), 0);
+    queue.advanceReturns();
+    EXPECT_EQ(queue.freeCount(true), 0);
+    queue.advanceReturns();
+    EXPECT_EQ(queue.freeCount(true), 2);
+    queue.advanceReturns();
+    EXPECT_EQ(queue.freeCount(true), 3);
+    EXPECT_TRUE(queue.admit(4, true, 4, true));
+    queue.clear();
+    EXPECT_TRUE(queue.empty());
+    EXPECT_EQ(queue.freeCount(true), 4);
+}
+
 TEST(VectorMerge, CapacityIsHeldUntilResultRelease)
 {
     VectorMergeQueue<unsigned> queue(2);

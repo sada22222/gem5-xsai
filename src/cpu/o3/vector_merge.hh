@@ -4,9 +4,11 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 namespace gem5::o3
 {
@@ -24,6 +26,7 @@ class VectorMergeQueue
         Item item;
         bool completed = false;
         typename ReadyMap::iterator ready{};
+        unsigned slot = 0;
     };
 
     const unsigned capacity;
@@ -31,16 +34,58 @@ class VectorMergeQueue
     std::array<unsigned, 2> used{};
     std::array<ReadyMap, 2> ready;
     std::unordered_map<uint64_t, Entry> entries;
+    const unsigned returnBanks;
+    std::deque<unsigned> freeLoads;
+    std::vector<bool> releaseMask;
+    std::vector<unsigned> selectedReturns;
+    unsigned pendingReturns = 0;
+
+    void releaseSlot(const Entry &entry)
+    {
+        if (returnBanks && entry.load) {
+            releaseMask[entry.slot] = true;
+            ++pendingReturns;
+        }
+    }
 
     static unsigned pool(bool load) { return load ? 0 : 1; }
 
   public:
     explicit VectorMergeQueue(unsigned entries_per_pool,
-                              unsigned oldest_reserve = 1)
+                              unsigned oldest_reserve = 1,
+                              unsigned load_return_banks = 0)
         : capacity(entries_per_pool),
-          oldestReserve(capacity ? oldest_reserve : 0)
+          oldestReserve(capacity ? oldest_reserve : 0),
+          returnBanks(load_return_banks),
+          releaseMask(returnBanks ? capacity : 0)
     {
         assert(!capacity || (oldestReserve > 0 && oldestReserve <= capacity));
+        clear();
+    }
+
+    unsigned freeCount(bool load) const
+    {
+        return load && returnBanks ? freeLoads.size() : capacity - occupancy(load);
+    }
+
+    void advanceReturns()
+    {
+        if (!pendingReturns)
+            return;
+        for (unsigned slot : selectedReturns) {
+            freeLoads.push_back(slot);
+            --pendingReturns;
+        }
+        selectedReturns.clear();
+        for (unsigned bank = 0; bank < returnBanks; ++bank) {
+            for (unsigned slot = bank; slot < capacity; slot += returnBanks) {
+                if (releaseMask[slot]) {
+                    releaseMask[slot] = false;
+                    selectedReturns.push_back(slot);
+                    break;
+                }
+            }
+        }
     }
 
     bool
@@ -54,17 +99,20 @@ class VectorMergeQueue
         }
         // Leave configured headroom inside the existing capacity. An actual
         // LSQ head can use it to break a younger replay/older retirement cycle.
-        const unsigned limit = is_lsq_head ? capacity : capacity - oldestReserve;
-        if (used[pool(load)] >= limit)
+        if (freeCount(load) <= (is_lsq_head ? 0 : oldestReserve))
             return false;
-        entries.emplace(sequence, Entry{load, item});
+        auto owner = entries.emplace(sequence, Entry{load, item}).first;
+        if (load && returnBanks) {
+            owner->second.slot = freeLoads.front();
+            freeLoads.pop_front();
+        }
         ++used[pool(load)];
         return true;
     }
 
     bool contains(uint64_t sequence) const { return entries.count(sequence); }
     unsigned occupancy(bool load) const { return used[pool(load)]; }
-    bool empty() const { return entries.empty(); }
+    bool empty() const { return entries.empty() && !pendingReturns; }
 
     bool
     complete(uint64_t sequence, uint64_t result_tick)
@@ -89,6 +137,7 @@ class VectorMergeQueue
         const auto found = entries.find(sequence);
         assert(found != entries.end());
         Item item = found->second.item;
+        releaseSlot(found->second);
         entries.erase(found);
         queue.erase(queue.begin());
         assert(used[pool(load)] != 0);
@@ -110,6 +159,7 @@ class VectorMergeQueue
             if (entry.completed)
                 ready[pool(entry.load)].erase(entry.ready);
             --used[pool(entry.load)];
+            releaseSlot(entry);
             it = entries.erase(it);
             ++removed;
         }
@@ -123,6 +173,13 @@ class VectorMergeQueue
         for (auto &queue : ready)
             queue.clear();
         used.fill(0);
+        freeLoads.clear();
+        for (unsigned slot = 0; slot < releaseMask.size(); ++slot) {
+            releaseMask[slot] = false;
+            freeLoads.push_back(slot);
+        }
+        pendingReturns = 0;
+        selectedReturns.clear();
     }
 };
 

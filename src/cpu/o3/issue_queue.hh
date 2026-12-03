@@ -634,6 +634,8 @@ class Scheduler : public SimObject
     bool consumeFixedVectorFu(const DynInstPtr& inst);
     void releaseFixedVectorFu(const DynInstPtr& inst);
     bool enableVectorVlsuFrontend = false;
+    bool vectorLoadMergeAtSplit = false;
+    bool loadSplitReady(const DynInstPtr &inst);
     std::unique_ptr<VectorVlsuFront<DynInstPtr>> vectorVlsuFront;
     unsigned vectorVlsuIssueWidth = 2;
     unsigned vectorVlsuLoadLowWatermark = 6;

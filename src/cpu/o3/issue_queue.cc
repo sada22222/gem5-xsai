@@ -1806,7 +1806,9 @@ IssueQue::scheduleInst()
             READYQ_PUSH(inst);
         } else if (!scheduler->admitVectorVlsuFront(inst)) {
             READYQ_PUSH(inst);
-        } else if (!cpu->getIEW()->admitVectorMerge(inst)) {
+        } else if (!(scheduler->vectorLoadMergeAtSplit && inst->isLoad() &&
+                     scheduler->isVectorVlsuInst(inst)) &&
+                   !cpu->getIEW()->admitVectorMerge(inst)) {
             // Reserve after split preparation, at the issue grant. A younger
             // pre-split owner could otherwise hold capacity while an older
             // selected request prevents it from reaching this same port.
@@ -2635,6 +2637,12 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
         dynamic_cast<const BaseO3CPUParams&>(cpu->params());
     smtIQPolicy = cpuParams.smtIQPolicy;
     enableVectorVlsuFrontend = cpuParams.enableVectorVlsuFrontend;
+    vectorLoadMergeAtSplit = cpuParams.vectorLoadMergeAtSplit;
+    fatal_if(vectorLoadMergeAtSplit && (!enableVectorVlsuFrontend ||
+             !cpuParams.vectorMergeBufferEntries ||
+             cpuParams.vectorVlsuSplitLatency < Cycles(1)),
+             "Split-stage load allocation requires a VLSU front, merge slots "
+             "and at least one split cycle");
     if (enableVectorVlsuFrontend) {
         panic_if(!cpuParams.vectorMergeBufferEntries ||
                  !cpuParams.vectorVlsuIssueWidth ||
@@ -2787,14 +2795,16 @@ Scheduler::addToFU(const DynInstPtr& inst)
                 cancelVectorVlsuFront(inst);
                 return;
             }
-            panic_if(!vectorVlsuFront->arrive(inst->seqNum,
-                        cpu->clockEdge(vectorVlsuSplitLatency + vectorVlsuOperandStages),
+            const Tick ready = cpu->clockEdge(vectorVlsuOperandStages +
+                (vectorLoadMergeAtSplit && inst->isLoad() ? Cycles(0) :
+                                                           vectorVlsuSplitLatency));
+            panic_if(!vectorVlsuFront->arrive(inst->seqNum, ready,
                         inst->vectorVlsuFrontGeneration),
                      "Vector VLSU arrival without matching first reservation");
             if (vectorVlsuOperandStages > Cycles(0)) ++stats.vectorOperandStageInsts;
             DPRINTF(VectorFixedTiming, "stage=vlsu event=arrive sn=%llu "
                     "ready=%llu generation=%llu\n", inst->seqNum,
-                    cpu->clockEdge(vectorVlsuSplitLatency + vectorVlsuOperandStages),
+                    ready,
                     inst->vectorVlsuFrontGeneration);
             return;
         }
@@ -2862,6 +2872,12 @@ Scheduler::tick()
     if (vectorVlsuFront) {
         stats.vectorVlsuFrontCanceled += vectorVlsuFront->removeIf(
             [](const auto &e) { return e.item->isSquashed() || e.item->canceled(); });
+        if (vectorLoadMergeAtSplit) {
+            vectorVlsuFront->advanceLoadStages(curTick(), cpu->clockEdge(Cycles(1)),
+                cpu->clockEdge(vectorVlsuSplitLatency - Cycles(1)),
+                [&](const DynInstPtr &inst) { return loadSplitReady(inst); },
+                [&](const DynInstPtr &inst) { return cpu->getIEW()->admitVectorMerge(inst); });
+        }
         stats.vectorVlsuFrontOccupancy += vectorVlsuFront->occupancy(true) +
                                           vectorVlsuFront->occupancy(false);
     }
@@ -3113,10 +3129,8 @@ Scheduler::vectorVlsuActualHead(const DynInstPtr &inst) const
 }
 
 bool
-Scheduler::admitVectorVlsuFront(const DynInstPtr &inst)
+Scheduler::loadSplitReady(const DynInstPtr &inst)
 {
-    if (!isVectorVlsuInst(inst) || inst->vectorVlsuFrontStarted ||
-        vectorVlsuFront->contains(inst->seqNum)) return true;
     const bool oldest = vectorVlsuActualHead(inst);
     const auto *si = static_cast<const RiscvISA::RiscvStaticInst *>(
         inst->staticInst.get());
@@ -3134,6 +3148,17 @@ Scheduler::admitVectorVlsuFront(const DynInstPtr &inst)
                 vectorVlsuLoadLowWatermark);
         return false;
     }
+    return true;
+}
+
+bool
+Scheduler::admitVectorVlsuFront(const DynInstPtr &inst)
+{
+    if (!isVectorVlsuInst(inst) || inst->vectorVlsuFrontStarted ||
+        vectorVlsuFront->contains(inst->seqNum)) return true;
+    if (inst->isLoad() && !vectorLoadMergeAtSplit && !loadSplitReady(inst))
+        return false;
+    const bool oldest = vectorVlsuActualHead(inst);
     if (!vectorVlsuFront->canReserve(inst->seqNum, inst->isLoad(),
                                      curTick(), oldest)) {
         ++stats.vectorVlsuFrontBlocked;
@@ -3540,7 +3565,7 @@ Scheduler::getInstToFU()
                     const bool available = canTakeVectorVlsuNative(inst, true);
                     if (!available) ++stats.vectorVlsuNativeBlocked;
                     return available;
-                });
+                }, load && vectorLoadMergeAtSplit);
             if (!ready) continue;
             const auto &inst = *ready;
             takeVectorVlsuNative(inst, true);

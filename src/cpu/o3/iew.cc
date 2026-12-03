@@ -129,7 +129,8 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       vectorMergeBufferDelay(params.vectorMergeBufferDelay),
       vectorMergeBufferWidth(params.vectorMergeBufferWidth),
       vectorMergeBuffer(vectorMergeBufferEntries,
-                        vectorMergeBufferOldestReserve),
+                        vectorMergeBufferOldestReserve,
+                        params.vectorLoadMergeAtSplit ? vectorMergeBufferWidth : 0),
       dataFenceWaitAtExecute(params.dataFenceWaitAtExecute),
       smtLQBorrowDonorHoldCycles(params.smtLQBorrowDonorHoldCycles),
       smtSQBorrowDonorHoldCycles(params.smtSQBorrowDonorHoldCycles),
@@ -3196,6 +3197,7 @@ IEW::tick()
         toFetch->iewInfo[tid].resolvedCFIs.clear();
     }
 
+    vectorMergeBuffer.advanceReturns();
     scheduler->tick();
     ldstQueue.tick();
 
