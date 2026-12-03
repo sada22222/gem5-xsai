@@ -32,6 +32,7 @@ class RiscvDecoder(InstDecoder):
     cxx_header = "arch/riscv/decoder.hh"
 
     vectorReductionTree = Param.Bool(False, "Use explicit FP reduction stages")
+    vectorVidPrefix = Param.Bool(False, "Split vid.v into result and prefix micro-ops")
     vectorReductionOldVdControl = Param.Bool(False,
         "Retain target-RTL old-vd control edges on intermediate reduction stages")
     vectorFloatMAClass = Param.Bool(False, "Separate vector FP multiply/FMA class")

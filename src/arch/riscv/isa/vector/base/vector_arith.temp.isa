@@ -103,6 +103,95 @@ template<typename ElemType>
 }
 }};
 
+def template VectorVidPrefixMicro {{
+template<typename ElemType>
+class %(class_name)sPrefixMicro : public VectorVMUNARY0MicroInst
+{
+  private:
+    RegId srcRegIdxArr[4];
+    RegId destRegIdxArr[1];
+    const bool writesPrefix;
+
+  public:
+    %(class_name)sPrefixMicro(ExtMachInst mi, uint8_t group, bool prefix)
+        : VectorVMUNARY0MicroInst(prefix ? "vid_v_prefix" : "vid_v_micro",
+              mi, %(op_class)s, group), writesPrefix(prefix)
+    {
+        %(set_reg_idx_arr)s;
+        setDestRegIdx(_numDestRegs++, RegId(VecRegClass,
+            (prefix ? VecTempReg0 : unsigned(mi.vd)) + group));
+        ++_numTypedDestRegs[VecRegClass];
+        if (group)
+            setSrcRegIdx(_numSrcRegs++, RegId(VecRegClass, VecTempReg0 + group - 1));
+        if (!prefix) {
+            SET_OLDDST_SRC();
+        }
+        SET_VL_SRC();
+        SET_VM_SRC();
+    }
+
+    Fault execute(ExecContext *xc, Trace::InstRecord *traceData) const override
+    {
+        if (machInst.vill)
+            return std::make_shared<IllegalInstFault>("VILL is set", machInst);
+
+        constexpr unsigned lanes = VLENB / sizeof(ElemType);
+        RiscvISA::vreg_t data;
+        unsigned base = 0;
+        if (microIdx) {
+            xc->getRegOperand(this, 0, &data);
+            base = data.as<uint32_t>()[0];
+        }
+        if (writesPrefix) {
+            data.zero();
+            data.as<uint32_t>()[0] = base + lanes;
+        } else {
+            const auto vl = xc->getRegOperand(this, vlsrcIdx);
+            const auto start = xc->readMiscReg(MISCREG_VSTART);
+            RiscvISA::vreg_t mask;
+            if (!vm)
+                xc->getRegOperand(this, vmsrcIdx, &mask);
+            xc->getRegOperand(this, oldDstIdx, &data);
+            auto *dst = data.as<ElemType>();
+            for (unsigned i = 0; start < vl && i < lanes; ++i) {
+                const unsigned ei = base + i;
+                if (ei < start)
+                    continue;
+                if (ei < vl && (vm || elem_mask(mask.as<uint8_t>(), ei)))
+                    dst[i] = ei;
+                else if (ei < vl ? machInst.vtype8.vma : machInst.vtype8.vta)
+                    dst[i] = std::numeric_limits<ElemType>::max();
+            }
+        }
+        xc->setRegOperand(this, 0, &data);
+        return NoFault;
+    }
+};
+}};
+
+def template VectorVidMacroConstructor {{
+template<typename ElemType>
+%(class_name)s<ElemType>::%(class_name)s(ExtMachInst mi)
+    : %(base_class)s("%(mnemonic)s", mi, %(op_class)s)
+{
+    const unsigned groups = vflmul < 1 ? 1 : vflmul;
+    for (unsigned i = 0; i < groups; ++i) {
+        if (mi.vectorVidPrefix) {
+            microops.push_back(new %(class_name)sPrefixMicro<ElemType>(mi, i, false));
+            // Each later pair consumes the same renamed prefix from the preceding group.
+            if (i + 1 < groups)
+                microops.push_back(new %(class_name)sPrefixMicro<ElemType>(mi, i, true));
+        } else {
+            microops.push_back(new %(class_name)sMicro<ElemType>(mi, i));
+        }
+    }
+    for (auto &op : microops)
+        op->setDelayedCommit();
+    microops.front()->setFirstMicroop();
+    microops.back()->setLastMicroop();
+}
+}};
+
 def template VectorIntMicroDeclare {{
 
 template<typename ElemType>

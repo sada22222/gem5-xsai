@@ -55,6 +55,7 @@ class Decoder : public InstDecoder
     ExtMachInst emi;
     uint32_t machInst;
     const bool vectorReductionTree;
+    const bool vectorVidPrefix;
     const bool vectorReductionOldVdControl;
     const bool vectorFloatMAClass;
     const bool vlenbReadOverlap;

@@ -75,6 +75,7 @@ BitUnion64(ExtMachInst)
     Bitfield<44>        vlenbReadOverlap;
     Bitfield<45>        vectorScalarHelpers;
     Bitfield<46>        vectorKeepVlVf;
+    Bitfield<48>        vectorVidPrefix;
     SubBitUnion(vtype8, 39, 32) // exclude vill
         Bitfield<39> vma;
         Bitfield<38> vta;

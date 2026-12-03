@@ -101,6 +101,7 @@ if __name__ == '__m5_main__':
                 cpu.enableVectorComplexDecode = True
                 for decoder in cpu.decoder:
                     decoder.vectorKeepVlVf = True
+                    decoder.vectorVidPrefix = True
                 cpu.enableVectorVlSharing = True
 
     # Retention filters victim candidates; use one compatible policy for

@@ -330,8 +330,12 @@ def format VectorIntFormat(code, category, *flags) {{
         VectorIntMicroDeclare.subst(microiop) + \
         VectorIntMicroConstructor.subst(microiop) + \
         VectorIntMicroExecute.subst(microiop) + \
-        VectorIntMacroDeclare.subst(iop) + \
-        VectorIntMacroConstructor.subst(iop)
+        VectorIntMacroDeclare.subst(iop)
+    if name == "vid_v":
+        header_output += VectorVidPrefixMicro.subst(iop)
+        header_output += VectorVidMacroConstructor.subst(iop)
+    else:
+        header_output += VectorIntMacroConstructor.subst(iop)
 
     decode_block = VectorIntDecodeBlock.subst(iop)
 }};

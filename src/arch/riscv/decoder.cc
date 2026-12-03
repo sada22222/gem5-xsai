@@ -48,6 +48,7 @@ GenericISA::BasicDecodeCache<Decoder, ExtMachInst> Decoder::defaultCache;
 Decoder::Decoder(const RiscvDecoderParams &p)
     : InstDecoder(p, &machInst),
       vectorReductionTree(p.vectorReductionTree),
+      vectorVidPrefix(p.vectorVidPrefix),
       vectorReductionOldVdControl(p.vectorReductionOldVdControl),
       vectorFloatMAClass(p.vectorFloatMAClass),
       vlenbReadOverlap(p.vlenbReadOverlap),
@@ -144,6 +145,7 @@ Decoder::decode(PCStateBase &_next_pc)
     emi.vtype8 = this->machVtype & 0xff;
     emi.vill = this->machVtype.vill;
     emi.vectorReductionTree = vectorReductionTree;
+    emi.vectorVidPrefix = vectorVidPrefix;
     emi.vectorReductionOldVdControl = vectorReductionOldVdControl;
     emi.vectorFloatMAClass = vectorFloatMAClass;
     emi.vlenbReadOverlap = vlenbReadOverlap;
