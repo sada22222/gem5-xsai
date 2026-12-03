@@ -64,6 +64,7 @@ output header {{
 #include "arch/riscv/insts/reduction_tree.hh"
 #include "arch/riscv/insts/unknown.hh"
 #include "arch/riscv/insts/vector.hh"
+#include "arch/riscv/vfexp2.hh"
 #include "cpu/static_inst.hh"
 #include "mem/packet.hh"
 #include "mem/request.hh"

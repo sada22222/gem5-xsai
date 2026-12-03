@@ -316,6 +316,7 @@ namespace RiscvISA
     [MISCREG_STIMECMP]      = "STIMECMP",
     [MISCREG_VSTIMECMP]     = "VSTIMECMP",
     [MISCREG_FFLAGS_EXE]    = "FFLAGS_EXE",
+    [MISCREG_VECTOR_FFLAGS_EXE] = "VECTOR_FFLAGS_EXE",
 }};
 
 
@@ -621,6 +622,7 @@ ISA::readMiscReg(int misc_reg)
         }
         break;
       case MISCREG_FFLAGS_EXE:
+      case MISCREG_VECTOR_FFLAGS_EXE:
         {
             return readMiscRegNoEffect(MISCREG_FFLAGS) & FFLAGS_MASK;
         }
@@ -895,10 +897,13 @@ ISA::setMiscReg(int misc_reg, RegVal val)
           case MISCREG_ISA:
             break;
           case MISCREG_FFLAGS_EXE:
+          case MISCREG_VECTOR_FFLAGS_EXE:
             {
                 DPRINTF(RiscvMisc, "Will set fs\n");
                 STATUS mstatus = readMiscRegNoEffect(MISCREG_STATUS);
                 mstatus.fs = 3;
+                if (misc_reg == MISCREG_VECTOR_FFLAGS_EXE)
+                    mstatus.vs = 3;
                 mstatus.sd = 1;
                 setMiscRegNoEffect(MISCREG_STATUS, mstatus);
 
@@ -907,6 +912,8 @@ ISA::setMiscReg(int misc_reg, RegVal val)
                 if (readMiscRegNoEffect(MISCREG_VIRMODE)) {
                     VSSTATUS vsstatus = readMiscRegNoEffect(MISCREG_VSSTATUS);
                     vsstatus.fs = 3;
+                    if (misc_reg == MISCREG_VECTOR_FFLAGS_EXE)
+                        vsstatus.vs = 3;
                     vsstatus.sd = 1;
                     setMiscRegNoEffect(MISCREG_VSSTATUS, vsstatus);
                 }

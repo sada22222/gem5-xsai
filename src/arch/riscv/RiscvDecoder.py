@@ -35,6 +35,7 @@ class RiscvDecoder(InstDecoder):
     vectorVidPrefix = Param.Bool(False, "Split vid.v into result and prefix micro-ops")
     vectorReductionOldVdControl = Param.Bool(False,
         "Retain target-RTL old-vd control edges on intermediate reduction stages")
+    enableVfexp2 = Param.Bool(False, "Decode XSAI vector base-two exponential instructions")
     vectorFloatMAClass = Param.Bool(False, "Separate vector FP multiply/FMA class")
     vlenbReadOverlap = Param.Bool(False,
         "Allow pure read-only vlenb accesses to use normal integer execution")

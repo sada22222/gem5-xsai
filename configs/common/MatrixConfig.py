@@ -245,6 +245,7 @@ def configure_xsai_matrix_cpu(cpu, *, vector_banks=False):
     for decoder in cpu.decoder:
         # Stock V3 VecFMAC uses VectorFloatArith, not the XSAI MA subclass.
         decoder.vectorFloatMAClass = False
+        decoder.enableVfexp2 = True
     topology = ("vecIQ=16/16/10 vectorPorts=2/2/1" if vector_banks else
                 "vecIQ=16/16/16/16 vectorPorts=1/1/1/1")
     dispatch = "shared rename group" if vector_banks else "DQ=32/16/16"

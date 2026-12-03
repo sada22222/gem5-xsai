@@ -50,6 +50,7 @@ Decoder::Decoder(const RiscvDecoderParams &p)
       vectorReductionTree(p.vectorReductionTree),
       vectorVidPrefix(p.vectorVidPrefix),
       vectorReductionOldVdControl(p.vectorReductionOldVdControl),
+      enableVfexp2(p.enableVfexp2),
       vectorFloatMAClass(p.vectorFloatMAClass),
       vlenbReadOverlap(p.vlenbReadOverlap),
       vectorScalarHelpers(p.vectorScalarHelpers),
@@ -147,6 +148,7 @@ Decoder::decode(PCStateBase &_next_pc)
     emi.vectorReductionTree = vectorReductionTree;
     emi.vectorVidPrefix = vectorVidPrefix;
     emi.vectorReductionOldVdControl = vectorReductionOldVdControl;
+    emi.enableVfexp2 = enableVfexp2;
     emi.vectorFloatMAClass = vectorFloatMAClass;
     emi.vlenbReadOverlap = vlenbReadOverlap;
     emi.vectorScalarHelpers = vectorScalarHelpers;

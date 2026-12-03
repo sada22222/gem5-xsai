@@ -700,6 +700,19 @@ decode QUADRANT {
                             auto fd = fsqrt<et>(ftype<et>(Vs2_vu[i]));
                             Vd_vu[i] = fd.v;
                         }}, OPFVV, VectorFloatArithOp);
+                        0x01: vfexp2_v({{
+                            constexpr auto format = sizeof(vu) == 2 ?
+                                Vfexp2Format::Fp16 : Vfexp2Format::Fp32;
+                            const auto result = vfexp2(Vs2_vu[i], format, frm);
+                            Vd_vu[i] = result.bits;
+                            softfloat_exceptionFlags |= result.flags;
+                        }}, OPFVV, VectorFloatArithOp);
+                        0x02: vfexp2bf16_v({{
+                            const auto result = vfexp2(Vs2_vu[i],
+                                Vfexp2Format::Bf16, frm);
+                            Vd_vu[i] = result.bits;
+                            softfloat_exceptionFlags |= result.flags;
+                        }}, OPFVV, VectorFloatArithOp);
                         0x04: vfrsqrt7_v({{
                             auto fd = frsqrte7<et>(ftype<et>(Vs2_vu[i]));
                             Vd_vu[i] = fd.v;

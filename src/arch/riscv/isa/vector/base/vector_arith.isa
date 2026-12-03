@@ -766,7 +766,28 @@ def format VectorFloatCvtFormat(code, category, *flags) {{
     code = regularAgnosticWrapper(code)
     code = eiDeclarePrefix(code)
     code = loopWrapper(code)
-    code = fflags_wrapper(code)
+    is_exp2 = name in ('vfexp2_v', 'vfexp2bf16_v')
+    if is_exp2:
+        code = """
+            const STATUS status = xc->readMiscReg(MISCREG_STATUS);
+            if (!status.vs || !status.fs || xc->readMiscReg(MISCREG_VSTART)) {
+                return std::make_shared<IllegalInstFault>(
+                    "Vector EXP2 requires FS, VS and vstart=0", machInst);
+            }
+            if (xc->readMiscReg(MISCREG_VIRMODE)) {
+                const VSSTATUS vsstatus = xc->readMiscReg(MISCREG_VSSTATUS);
+                if (!vsstatus.vs || !vsstatus.fs) {
+                    return std::make_shared<IllegalInstFault>(
+                        "Vector EXP2 disabled in virtual mode", machInst);
+                }
+            }
+        """ + code + """
+            xc->setMiscReg(MISCREG_VECTOR_FFLAGS_EXE,
+                           softfloat_exceptionFlags);
+            softfloat_exceptionFlags = 0;
+        """
+    else:
+        code = fflags_wrapper(code)
 
     vm_decl_rd = vmDeclAndReadData()
 
@@ -789,7 +810,8 @@ def format VectorFloatCvtFormat(code, category, *flags) {{
         VectorFloatCvtMacroDeclare.subst(iop) + \
         VectorFloatMacroConstructor.subst(iop)
 
-    decode_block = VectorFloatDecodeBlock.subst(iop)
+    decode_template = VectorExp2DecodeBlock if is_exp2 else VectorFloatDecodeBlock
+    decode_block = decode_template.subst(iop)
 }};
 
 def format VectorFloatWideningFormat(code, category, *flags) {{

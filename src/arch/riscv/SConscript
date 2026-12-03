@@ -45,6 +45,7 @@ Import('*')
 
 Source('decoder.cc', tags='riscv isa')
 Source('insts/vector_scalar.cc', tags='riscv isa')
+Source('vfexp2.cc', tags='riscv isa')
 Source('faults.cc', tags='riscv isa')
 Source('isa.cc', tags='riscv isa')
 if env['CONF']['GEM5_ENABLE_MATRIX']:
@@ -65,6 +66,7 @@ Source('bare_metal/fs_workload.cc', tags='riscv isa')
 
 GTest('old_vd_elim.test', 'old_vd_elim.test.cc')
 GTest('vector_timing.test', 'vector_timing.test.cc')
+GTest('vfexp2.test', 'vfexp2.test.cc', 'vfexp2.cc')
 
 SimObject('PMAChecker.py', sim_objects=['PMAChecker'], tags='riscv isa')
 SimObject('PMP.py', sim_objects=['PMP'], tags='riscv isa')

@@ -705,6 +705,23 @@ default: GEM5_UNREACHABLE;
 
 }};
 
+def template VectorExp2DecodeBlock {{
+{
+const unsigned lmul = machInst.vtype8.vlmul;
+const unsigned reg_mask = lmul < 4 ? (1U << lmul) - 1 : 0;
+if (!machInst.enableVfexp2 || machInst.vill || lmul == 4 ||
+    ((machInst.vs2 | machInst.vd) & reg_mask) ||
+    (!machInst.vm && machInst.vd == 0)) {
+    return new Unknown(machInst);
+}
+if (machInst.vtype8.vsew == 1)
+    return new %(class_name)s<float16_t>(machInst);
+if (machInst.vtype8.vsew == 2 && machInst.vs1 == 1)
+    return new %(class_name)s<float32_t>(machInst);
+return new Unknown(machInst);
+}
+}};
+
 def template VectorFloatCvtMacroDeclare {{
 
 template<typename ElemType>

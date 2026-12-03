@@ -57,6 +57,7 @@ class Decoder : public InstDecoder
     const bool vectorReductionTree;
     const bool vectorVidPrefix;
     const bool vectorReductionOldVdControl;
+    const bool enableVfexp2;
     const bool vectorFloatMAClass;
     const bool vlenbReadOverlap;
     const bool vectorScalarHelpers;
