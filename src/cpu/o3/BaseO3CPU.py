@@ -215,6 +215,8 @@ class BaseO3CPU(BaseCPU):
         "Squash younger instructions after architectural data-fence retirement")
     dataFenceWaitAtExecute = Param.Bool(False,
         "Complete ordinary data fences after registered store-drain feedback")
+    vectorIqStagedEnqueue = Param.Bool(False,
+        "Model enqueue and simple entries in the XSAI fixed vector banks")
     enableVectorVlsuFrontend = Param.Bool(False,
         "Enable shared first-admission VLSU lanes and bounded split staging")
     vectorVlsuIssueWidth = Param.Unsigned(2,

@@ -1842,8 +1842,51 @@ IssueQue::scheduleInst()
 }
 
 void
+IssueQue::advanceEnqueueEntries()
+{
+    auto released = [](const DynInstPtr &inst) {
+        return inst->isIssued() || inst->isSquashed();
+    };
+    for (auto *entries : {&enqueueEntries, &simpleEntries})
+        entries->erase(std::remove_if(entries->begin(), entries->end(), released),
+                       entries->end());
+
+    // Each fixed bank has two enqueue, two simple and twelve complex entries.
+    const unsigned complexUsed = instNum - simpleEntries.size() -
+                                 enqueueEntries.size();
+    const unsigned freeComplex = iqsize - 2 * inports - complexUsed;
+    const bool issuedAtInput = std::any_of(enqueueEntries.begin(),
+        enqueueEntries.end(), [](const DynInstPtr &inst) {
+            return inst->isScheduled();
+        });
+    enqueueOpen = enqueueEntries.empty() ||
+                  (simpleEntries.empty() && !issuedAtInput);
+    if (simpleEntries.empty() && enqueueEntries.size() <= freeComplex &&
+        !issuedAtInput) {
+        enqueueEntries.clear();
+        return;
+    }
+    unsigned free = freeComplex;
+    simpleEntries.erase(std::remove_if(simpleEntries.begin(), simpleEntries.end(),
+        [&](const DynInstPtr &inst) {
+            if (!free || inst->isScheduled())
+                return false;
+            --free;
+            return true;
+        }), simpleEntries.end());
+    if (!issuedAtInput && enqueueEntries.size() + simpleEntries.size() <=
+            static_cast<unsigned>(inports)) {
+        simpleEntries.insert(simpleEntries.end(), enqueueEntries.begin(),
+                             enqueueEntries.end());
+        enqueueEntries.clear();
+    }
+}
+
+void
 IssueQue::tick()
 {
+    if (stagedEnqueue)
+        advanceEnqueueEntries();
     iqstats->avgInsts = instNum;
     iqstats->vectorFixedIssueQueueOccupancy += vectorFixedIssueQ.size();
 
@@ -1873,7 +1916,7 @@ IssueQue::ready(ThreadID tid)
     if (globalFull) {
         DPRINTF(Schedule, "has full!\n");
     }
-    if (bwFull || globalFull) {
+    if (bwFull || globalFull || (stagedEnqueue && !enqueueOpen)) {
         return false;
     }
 
@@ -1914,6 +1957,10 @@ void
 IssueQue::insert(const DynInstPtr& inst)
 {
     assert(instNum < iqsize);
+    if (stagedEnqueue) {
+        assert(enqueueOpen && enqueueEntries.size() < inports);
+        enqueueEntries.push_back(inst);
+    }
     (*instNumClassify[inst->opClass()])++;
     instNum++;
     if (xsaiVectorFirstUnit >= 0)
@@ -2704,6 +2751,10 @@ Scheduler::setCPU(CPU* cpu, LSQ* lsq, IEW* iew)
                       it->readyQclassify[FloatMvOp] || it->readyQclassify[FloatMiscOp] ||
                       it->readyQclassify[FloatSqrtOp]),
                  "FP speculative wakeup requires two issue stages");
+        it->stagedEnqueue = cpuParams.vectorIqStagedEnqueue &&
+            (it->xsaiVectorFirstUnit == 0 || it->xsaiVectorFirstUnit == 2);
+        fatal_if(it->stagedEnqueue && (it->inports != 2 || it->iqsize != 16),
+                 "Staged vector enqueue requires the 2/2/12 XSAI bank layout");
         it->setCPU(cpu);
         it->selector->setparent(this, it);
     }

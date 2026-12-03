@@ -184,6 +184,11 @@ class IssueQue : public SimObject
     uint64_t instNumInsert = 0;
     // New enqueues and rejected output grants become selectable next cycle.
     std::vector<InstSeqNum> deferredSelections;
+    bool stagedEnqueue = false;
+    bool enqueueOpen = true;
+    std::vector<DynInstPtr> enqueueEntries;
+    std::vector<DynInstPtr> simpleEntries;
+    void advanceEnqueueEntries();
 
     std::vector<uint8_t*> instNumClassify;
     uint64_t instNum = 0;
