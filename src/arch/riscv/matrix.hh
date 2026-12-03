@@ -38,6 +38,7 @@
 #include "arch/riscv/regs/renameable_misc.hh"
 #include "arch/riscv/types.hh"
 #include "cpu/reg_class.hh"
+#include "matrix/MatrixTypes.hh"
 
 namespace gem5
 {
@@ -54,13 +55,22 @@ inline constexpr RegVal MatrixSewE8 = 0;
 inline constexpr RegVal MatrixSewE16 = 1;
 inline constexpr RegVal MatrixSewE32 = 2;
 
-enum class MatrixElemKind : uint8_t
+inline matrix::MatrixElemType
+matrixConfigElemType(RegVal config)
 {
-    None,
-    Int8,
-    Fp16,
-    Int32,
-};
+    using Type = matrix::MatrixElemType;
+    switch (config & 0xff) {
+      case 2: return Type::Int8;
+      case 3: return Type::Uint8;
+      case 4: return Type::Int32;
+      case 7: return Type::Fp8E5M2;
+      case 8: return Type::Fp8E4M3;
+      case 9: return Type::Fp16;
+      case 10: return Type::Bf16;
+      case 12: return Type::Fp32;
+      default: return Type::Invalid;
+    }
+}
 
 struct MatrixStaticInfo
 {
@@ -102,11 +112,11 @@ namespace matrix_static_info
 
 inline bool
 lsuEncodingLegal(const MatrixStaticInfo &info, uint8_t widths,
-                 MatrixElemKind elem_kind)
+                 matrix::MatrixElemType elem_kind)
 {
     return (info.rd & 0x18) == 0 &&
            (info.lsuIsAcc ? (info.rd & 4) != 0 : (info.rd & 4) == 0) &&
-           elem_kind != MatrixElemKind::None &&
+           elem_kind != matrix::MatrixElemType::Invalid &&
            (info.lsuIsAcc ? widths == MatrixSewE32 :
             (widths == MatrixSewE8 || widths == MatrixSewE16));
 }

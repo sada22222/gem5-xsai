@@ -35,7 +35,11 @@
 #include <optional>
 #include <utility>
 
+#include "base/intmath.hh"
+#include "base/trace.hh"
 #include "cpu/thread_context.hh"
+#include "debug/MatrixCompute.hh"
+#include "matrix/FloatMma.hh"
 #include "matrix/MemoryLoader.hh"
 #include "mem/request.hh"
 #include "sim/full_system.hh"
@@ -50,8 +54,7 @@ namespace matrix
 namespace
 {
 
-constexpr unsigned MatrixTileMn = 8;
-constexpr unsigned Int8KGroup = 32;
+constexpr unsigned FReducePePipelineTailCycles = 6;
 
 MatrixBankKind
 lsuMatrixBank(const AmuLsuDesc &desc)
@@ -86,23 +89,6 @@ makeCompletion(uint64_t seq, CuteRequestKind kind, CuteCompletionStatus status)
     completion.kind = kind;
     completion.status = status;
     return completion;
-}
-
-bool
-isInt8TileWritebackMma(const AmuMmaDesc &desc)
-{
-    const bool int8_tags =
-        desc.lhsElemType == MatrixElemType::Int8 &&
-        desc.rhsElemType == MatrixElemType::Int8 &&
-        desc.dstElemType == MatrixElemType::Int32;
-    const bool int8_encodings =
-        (desc.types1 == 0 || desc.types1 == 0x4) &&
-        (desc.types2 == 0 || desc.types2 == 0x4) &&
-        (desc.typed == 0 || desc.typed == 0x2);
-    return !desc.isFp && int8_tags && int8_encodings &&
-           desc.mtilem % MatrixTileMn == 0 &&
-           desc.mtilen % MatrixTileMn == 0 &&
-           desc.mtilek % Int8KGroup == 0;
 }
 
 CuteCompletion
@@ -417,11 +403,17 @@ DetailedCuteBackend::buildTensorFromTimingLoadData(TaskSlot &task)
           case MatrixElemType::Int64:
             value = static_cast<int64_t>(raw);
             break;
+          case MatrixElemType::Uint8:
           case MatrixElemType::Fp16:
           case MatrixElemType::Bf16:
           case MatrixElemType::Tf32:
+          case MatrixElemType::Fp8E4M3:
+          case MatrixElemType::Fp8E5M2:
+          case MatrixElemType::Fp32:
             value = static_cast<int64_t>(raw);
             break;
+          case MatrixElemType::Invalid:
+            return false;
         }
         tensor.elements.push_back(value);
     }
@@ -745,6 +737,8 @@ DetailedCuteBackend::applyWriteFinish(const DecodedFifoEntry &entry)
         scoreboard.onLoadFinish(entry);
     } else if (entry.isMma) {
         scoreboard.onComputeWriteFinishC(entry);
+        DPRINTFR(MatrixCompute, "WriteCFinish step=%llu seq=%llu\n",
+                 backendStep, entry.request.seq);
     } else if (entry.isZeroAcc) {
         scoreboard.onArithFinish(entry);
     }
@@ -881,24 +875,19 @@ DetailedCuteBackend::beginComputeUnit(ComputeTaskState &task,
     task.terminalIssued = false;
     task.unitIssueStep = backendStep;
 
-    switch (kind) {
-      case ComputeUnitKind::ADC:
-        break;
-      case ComputeUnitKind::BDC:
-        break;
-      case ComputeUnitKind::MTE:
-        {
-            const auto timing = computeMteTiming(task.entry.request.mma);
-            task.executeCyclesRemaining = computeExecuteLatency(task.entry);
-            task.cdcWritebackBeatsRemaining =
-                std::max(1U, timing.cdcWriteCycles);
+    if (kind == ComputeUnitKind::MTE) {
+        const auto &mma = task.entry.request.mma;
+        constexpr unsigned tile_size = 8;
+        unsigned beats = 0;
+        if (mma.mtilem <= 128 && mma.mtilen == 128 && mma.mtilek <= 64) {
+            const unsigned k_beats =
+                mma.mtilek * elemBytes(mma.lhsElemType) / MmaReduceBytes;
+            beats = divCeil(mma.mtilem, tile_size) * (mma.mtilen / tile_size) *
+                    k_beats;
         }
-        break;
-      case ComputeUnitKind::CDC:
-        break;
-      case ComputeUnitKind::None:
-      case ComputeUnitKind::Count:
-        break;
+        task.executeCyclesRemaining =
+            beats ? beats + FReducePePipelineTailCycles : 1;
+        task.cdcWritebackBeatsRemaining = std::max(1U, beats);
     }
 }
 
@@ -959,10 +948,6 @@ DetailedCuteBackend::advanceComputeRead(ComputeTaskState &task,
 
     static constexpr std::array<MatrixBankKind, ComputeReadCount> banks = {
         MatrixBankKind::A, MatrixBankKind::B, MatrixBankKind::C};
-    static constexpr std::array<TaskEventKind, ComputeReadCount> events = {
-        TaskEventKind::ComputeReadAFinish,
-        TaskEventKind::ComputeReadBFinish,
-        TaskEventKind::ComputeReadCFinish};
 
     const auto &desc = task.entry.request.mma;
     const uint8_t reg = task.entry.readRegs[read_idx];
@@ -975,8 +960,9 @@ DetailedCuteBackend::advanceComputeRead(ComputeTaskState &task,
         task.bufferedCompletion.status = CuteCompletionStatus::Unsupported;
     }
 
+    // Snapshot the tile now. The controllers release the read hazards only
+    // after their last beat has reached the PE array.
     task.reads[read_idx] = ReadState::Complete;
-    enqueueTaskEvent(task.entry, events[read_idx]);
 }
 
 void
@@ -992,7 +978,8 @@ DetailedCuteBackend::advanceComputeExecute(ComputeTaskState &task)
     };
 
     task.hasBufferedTensor = false;
-    if (!computeDatatypeSupported(task.entry.request.mma) ||
+    const auto &desc = task.entry.request.mma;
+    if (!supportedMmaTypes(desc) || !supportedMmaShape(desc) ||
         task.bufferedCompletion.status != CuteCompletionStatus::Success) {
         task.bufferedCompletion = makeCompletion(
             task.entry.request.seq, CuteRequestKind::Mma,
@@ -1001,20 +988,23 @@ DetailedCuteBackend::advanceComputeExecute(ComputeTaskState &task)
         return;
     }
 
-    if (isInt8TileWritebackMma(task.entry.request.mma)) {
-        const auto &desc = task.entry.request.mma;
-        task.bufferedCompletion = makeCompletion(
-            task.entry.request.seq, CuteRequestKind::Mma,
-            CuteCompletionStatus::Success);
-        const auto &a_tensor = task.readTensors[ComputeReadAIdx];
-        const auto &b_tensor = task.readTensors[ComputeReadBIdx];
-        const auto &c_tensor = task.readTensors[ComputeReadCIdx];
-        MatrixTensor tensor;
-        tensor.rows = desc.mtilem;
-        tensor.cols = desc.mtilen;
-        tensor.elemType = MatrixElemType::Int32;
-        tensor.elements.assign(
-            static_cast<size_t>(desc.mtilem) * desc.mtilen, 0);
+    task.bufferedCompletion = makeCompletion(
+        task.entry.request.seq, CuteRequestKind::Mma,
+        CuteCompletionStatus::Success);
+    const auto &a_tensor = task.readTensors[ComputeReadAIdx];
+    const auto &b_tensor = task.readTensors[ComputeReadBIdx];
+    const auto &c_tensor = task.readTensors[ComputeReadCIdx];
+    MatrixTensor tensor;
+    tensor.rows = desc.mtilem;
+    tensor.cols = desc.mtilen;
+    tensor.elemType = desc.dstElemType;
+    tensor.elements.assign(
+        static_cast<size_t>(desc.mtilem) * desc.mtilen, 0);
+    if (desc.isFp()) {
+        computeFloatMma(a_tensor, b_tensor, c_tensor, tensor);
+    } else {
+        const bool signed_a = desc.lhsElemType == MatrixElemType::Int8;
+        const bool signed_b = desc.rhsElemType == MatrixElemType::Int8;
         for (uint32_t m = 0; m < desc.mtilem; ++m) {
             for (uint32_t n = 0; n < desc.mtilen; ++n) {
                 uint32_t acc = c_tensor.elements[size_t(m) * c_tensor.cols + n];
@@ -1023,9 +1013,9 @@ DetailedCuteBackend::advanceComputeExecute(ComputeTaskState &task)
                         static_cast<size_t>(m) * a_tensor.cols + k];
                     const auto b = b_tensor.elements[
                         static_cast<size_t>(k) * b_tensor.cols + n];
-                    const int32_t lhs = desc.types1 & 4 ?
+                    const int32_t lhs = signed_a ?
                         static_cast<int8_t>(a) : static_cast<uint8_t>(a);
-                    const int32_t rhs = desc.types2 & 4 ?
+                    const int32_t rhs = signed_b ?
                         static_cast<int8_t>(b) : static_cast<uint8_t>(b);
                     acc += static_cast<uint32_t>(lhs * rhs);
                 }
@@ -1033,14 +1023,9 @@ DetailedCuteBackend::advanceComputeExecute(ComputeTaskState &task)
                     static_cast<size_t>(m) * desc.mtilen + n] = acc;
             }
         }
-        task.bufferedTensor = std::move(tensor);
-        task.hasBufferedTensor = true;
-        task.unitWorkDone = true;
-        finish_streaming_writeback();
-        return;
     }
-
-    task.bufferedCompletion.status = CuteCompletionStatus::Unsupported;
+    task.bufferedTensor = std::move(tensor);
+    task.hasBufferedTensor = true;
     task.unitWorkDone = true;
     finish_streaming_writeback();
 }
@@ -1298,6 +1283,13 @@ DetailedCuteBackend::serviceActiveComputeUnits()
             if (backendStep <= task.unitIssueStep) {
                 continue;
             }
+            if (task.executeCyclesRemaining == FReducePePipelineTailCycles) {
+                enqueueTaskEvent(task.entry, TaskEventKind::ComputeReadAFinish);
+                enqueueTaskEvent(task.entry, TaskEventKind::ComputeReadBFinish);
+                enqueueTaskEvent(task.entry, TaskEventKind::ComputeReadCFinish);
+                DPRINTFR(MatrixCompute, "ReadFinish step=%llu seq=%llu\n",
+                         backendStep, task.entry.request.seq);
+            }
             if (task.executeCyclesRemaining > 1) {
                 --task.executeCyclesRemaining;
             } else if (task.executeCyclesRemaining == 1) {
@@ -1321,6 +1313,7 @@ DetailedCuteBackend::dispatchReadyComputeUnits()
         }
         if (task.activeUnit == ComputeUnitKind::None &&
             task.reads[ComputeReadCIdx] == ReadState::NotIssued &&
+            backendStep > task.unitIssueStep &&
             computeUnitAvailable(ComputeUnitKind::ADC) &&
             computeUnitAvailable(ComputeUnitKind::BDC) &&
             computeUnitAvailable(ComputeUnitKind::CDC)) {
@@ -1485,9 +1478,9 @@ bool
 DetailedCuteBackend::issuePathReady(const DecodedFifoEntry &entry) const
 {
     if (entry.isMma) {
-        return computeUnitAvailable(ComputeUnitKind::ADC) &&
-               computeUnitAvailable(ComputeUnitKind::BDC) &&
-               computeUnitAvailable(ComputeUnitKind::CDC);
+        // TaskController has one compute owner across ADC, BDC and CDC.
+        // The owner is released by the final CDC write completion.
+        return computeTasks.empty();
     }
     if (entry.isRelease) {
         return releaseReady() && !releaseTask.has_value();
@@ -1534,6 +1527,10 @@ DetailedCuteBackend::dispatchTask(const DecodedFifoEntry &entry)
       case MicroTaskKind::Compute: {
         auto &compute = computeTasks.emplace_back();
         compute.entry = entry;
+        // Latch the common microtask configuration before requesting A/B/C.
+        compute.unitIssueStep = backendStep;
+        DPRINTFR(MatrixCompute, "ComputeIssue step=%llu seq=%llu pc=%#x\n",
+                 backendStep, entry.request.seq, entry.request.pc);
         compute.bufferedCompletion = makeCompletion(
             entry.request.seq, CuteRequestKind::Mma,
             CuteCompletionStatus::Success);
@@ -1579,130 +1576,6 @@ bool
 DetailedCuteBackend::computeUnitAvailable(ComputeUnitKind kind) const
 {
     return !computeUnitBusy(kind);
-}
-
-namespace
-{
-
-constexpr unsigned RtlTensorMn = 128;
-constexpr unsigned RtlTensorK = 64;
-constexpr unsigned RtlMatrixMn = 8;
-constexpr unsigned RtlReduceWidthBytes = 32;
-constexpr unsigned FReducePePipelineTailCycles = 6;
-
-bool
-isSupportedInt8Mma(const AmuMmaDesc &desc)
-{
-    return !desc.isFp &&
-           desc.lhsElemType == MatrixElemType::Int8 &&
-           desc.rhsElemType == MatrixElemType::Int8 &&
-           desc.dstElemType == MatrixElemType::Int32 &&
-           (desc.types1 == 0 || desc.types1 == 0x4) &&
-           (desc.types2 == 0 || desc.types2 == 0x4) &&
-           (desc.typed == 0 || desc.typed == 0x2);
-}
-
-std::pair<unsigned, unsigned>
-kScaleForMmaEncoding(uint8_t type_encoding)
-{
-    switch (type_encoding & 0x3) {
-      case 0x0:
-        return {1, 1};
-      case 0x1:
-        return {2, 1};
-      case 0x2:
-        return {4, 1};
-      default:
-        return {1, 2};
-    }
-}
-
-std::pair<unsigned, unsigned>
-kScaleForElemType(MatrixElemType elem_type)
-{
-    switch (elem_type) {
-      case MatrixElemType::Int8:
-        return {1, 1};
-      case MatrixElemType::Int16:
-      case MatrixElemType::Fp16:
-      case MatrixElemType::Bf16:
-        return {2, 1};
-      case MatrixElemType::Int32:
-      case MatrixElemType::Tf32:
-        return {4, 1};
-      case MatrixElemType::Int64:
-        return {8, 1};
-    }
-
-    return {1, 1};
-}
-
-unsigned
-ceilDiv(unsigned lhs, unsigned rhs)
-{
-    return (lhs + rhs - 1) / rhs;
-}
-
-std::pair<unsigned, unsigned>
-kScaleForMmaDesc(const AmuMmaDesc &desc)
-{
-    if (desc.types1 != 0) {
-        return kScaleForMmaEncoding(desc.types1);
-    }
-
-    return kScaleForElemType(desc.lhsElemType);
-}
-
-} // anonymous namespace
-
-// Active compute path: datatype gating and MMA latency progression.
-bool
-DetailedCuteBackend::computeDatatypeSupported(const AmuMmaDesc &desc) const
-{
-    return computeMteTiming(desc).supported && isSupportedInt8Mma(desc);
-}
-
-MteTiming
-DetailedCuteBackend::computeMteTiming(const AmuMmaDesc &desc) const
-{
-    MteTiming timing;
-
-    if (desc.mtilem == 0 || desc.mtilen == 0 || desc.mtilek == 0 ||
-        desc.mtilem > RtlTensorMn ||
-        desc.mtilen > RtlTensorMn ||
-        desc.mtilek > RtlTensorK ||
-        desc.mtilen != RtlTensorMn) {
-        return timing;
-    }
-
-    const auto [k_scale_num, k_scale_den] = kScaleForMmaDesc(desc);
-    const unsigned scaled_k_bytes =
-        (desc.mtilek * k_scale_num) / k_scale_den;
-    const unsigned m_iters = ceilDiv(desc.mtilem, RtlMatrixMn);
-    const unsigned n_iters = desc.mtilen / RtlMatrixMn;
-    const unsigned k_iters = scaled_k_bytes / RtlReduceWidthBytes;
-    if (k_iters == 0) {
-        return timing;
-    }
-
-    timing.acceptedInputBeats = m_iters * n_iters * k_iters;
-    timing.cdcWriteCycles = timing.acceptedInputBeats;
-    timing.supported = true;
-    return timing;
-}
-
-unsigned
-DetailedCuteBackend::computeExecuteLatency(const DecodedFifoEntry &entry) const
-{
-    assert(entry.isMma);
-
-    const auto timing = computeMteTiming(entry.request.mma);
-    if (!timing.supported) {
-        return 1;
-    }
-
-    return std::max(1U, timing.acceptedInputBeats +
-                        FReducePePipelineTailCycles);
 }
 
 } // namespace matrix

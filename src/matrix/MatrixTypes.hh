@@ -69,8 +69,15 @@ enum class MatrixElemType : uint8_t
     Int64,
     Fp16,
     Bf16,
-    Tf32
+    Tf32,
+    Fp8E4M3,
+    Fp8E5M2,
+    Fp32,
+    Uint8,
+    Invalid
 };
+
+inline constexpr unsigned MmaReduceBytes = 32;
 
 struct MatrixTensor
 {
@@ -139,14 +146,12 @@ struct AmuMmaDesc
     uint32_t mtilen = 0;
     uint32_t mtilek = 0;
     uint8_t rm = 0;
-    uint8_t types1 = 0;
-    uint8_t types2 = 0;
-    uint8_t typed = 0;
-    MatrixElemType lhsElemType = MatrixElemType::Int8;
-    MatrixElemType rhsElemType = MatrixElemType::Int8;
+    MatrixElemType lhsElemType = MatrixElemType::Uint8;
+    MatrixElemType rhsElemType = MatrixElemType::Uint8;
     MatrixElemType dstElemType = MatrixElemType::Int32;
-    bool isFp = false;
     bool sat = false;
+
+    bool isFp() const { return dstElemType == MatrixElemType::Fp32; }
 };
 
 struct AmuArithDesc
@@ -207,9 +212,8 @@ struct CuteRequest
     static CuteRequest
     makeMma(uint64_t seq, uint8_t md, uint8_t ms1, uint8_t ms2,
             uint32_t mtilem, uint32_t mtilen, uint32_t mtilek,
-            MatrixElemType lhs_elem_type = MatrixElemType::Int8,
-            MatrixElemType rhs_elem_type = MatrixElemType::Int8,
-            MatrixElemType dst_elem_type = MatrixElemType::Int32)
+            MatrixElemType lhs_elem_type, MatrixElemType rhs_elem_type,
+            MatrixElemType dst_elem_type)
     {
         CuteRequest req;
         req.seq = seq;
@@ -245,7 +249,10 @@ inline constexpr size_t
 elemBytes(MatrixElemType elem_type)
 {
     switch (elem_type) {
+      case MatrixElemType::Fp8E4M3:
+      case MatrixElemType::Fp8E5M2:
       case MatrixElemType::Int8:
+      case MatrixElemType::Uint8:
         return 1;
       case MatrixElemType::Int16:
         return 2;
@@ -257,7 +264,10 @@ elemBytes(MatrixElemType elem_type)
       case MatrixElemType::Bf16:
         return 2;
       case MatrixElemType::Tf32:
+      case MatrixElemType::Fp32:
         return 4;
+      case MatrixElemType::Invalid:
+        return 0;
     }
 
     return 0;
@@ -345,10 +355,28 @@ enum class MatrixRequestError : uint8_t
 };
 
 inline bool
-supportedInt8MmaShape(uint32_t m, uint32_t n, uint32_t k)
+supportedMmaTypes(const AmuMmaDesc &mma)
 {
-    return m >= 8 && m <= 128 && m % 8 == 0 &&
-           n == 128 && (k == 32 || k == 64);
+    using Type = MatrixElemType;
+    if (mma.dstElemType == Type::Int32) {
+        const auto is_byte = [](Type t) {
+            return t == Type::Int8 || t == Type::Uint8;
+        };
+        return is_byte(mma.lhsElemType) && is_byte(mma.rhsElemType);
+    }
+    return mma.isFp() && mma.lhsElemType == mma.rhsElemType &&
+           (mma.lhsElemType == Type::Bf16 ||
+            mma.lhsElemType == Type::Fp8E4M3 ||
+            mma.lhsElemType == Type::Fp8E5M2);
+}
+
+inline bool
+supportedMmaShape(const AmuMmaDesc &mma)
+{
+    const auto k_bytes = mma.mtilek * elemBytes(mma.lhsElemType);
+    return mma.mtilem >= 8 && mma.mtilem <= 128 && mma.mtilem % 8 == 0 &&
+           mma.mtilen == 128 &&
+           (k_bytes == MmaReduceBytes || k_bytes == 2 * MmaReduceBytes);
 }
 
 inline MatrixRequestError
@@ -358,13 +386,8 @@ validateMatrixRequest(const CuteRequest &req)
       case CuteRequestKind::Mma:
       {
         const auto &mma = req.mma;
-        if (!supportedInt8MmaShape(mma.mtilem, mma.mtilen, mma.mtilek) ||
-            mma.isFp || mma.sat || mma.lhsElemType != MatrixElemType::Int8 ||
-            mma.rhsElemType != MatrixElemType::Int8 ||
-            mma.dstElemType != MatrixElemType::Int32 ||
-            (mma.types1 != 0 && mma.types1 != 0x4) ||
-            (mma.types2 != 0 && mma.types2 != 0x4) ||
-            (mma.typed != 0 && mma.typed != 0x2)) {
+        if (!supportedMmaTypes(mma) || !supportedMmaShape(mma) ||
+            (!mma.isFp() && mma.sat)) {
             return MatrixRequestError::UnsupportedMma;
         }
         return MatrixRequestError::None;
@@ -375,10 +398,17 @@ validateMatrixRequest(const CuteRequest &req)
         const bool ab = lsu.isA != lsu.isB && !lsu.isAcc;
         const bool acc = lsu.isAcc && !lsu.isA && !lsu.isB;
         const bool ab_width =
-            (lsu.widths == 0 && lsu.elemType == MatrixElemType::Int8) ||
-            (lsu.widths == 1 && lsu.elemType == MatrixElemType::Fp16);
+            (lsu.widths == 0 &&
+             (lsu.elemType == MatrixElemType::Int8 ||
+              lsu.elemType == MatrixElemType::Uint8 ||
+              lsu.elemType == MatrixElemType::Fp8E4M3 ||
+              lsu.elemType == MatrixElemType::Fp8E5M2)) ||
+            (lsu.widths == 1 &&
+             (lsu.elemType == MatrixElemType::Fp16 ||
+              lsu.elemType == MatrixElemType::Bf16));
         const bool acc_width = lsu.widths == 2 &&
-            lsu.elemType == MatrixElemType::Int32;
+            (lsu.elemType == MatrixElemType::Int32 ||
+             lsu.elemType == MatrixElemType::Fp32);
         if (lsu.row == 0 || lsu.column == 0 ||
             lsu.row > 128 || lsu.column > 128 ||
             (!(ab && ab_width) && !(acc && acc_width)) ||

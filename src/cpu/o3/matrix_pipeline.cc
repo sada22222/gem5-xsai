@@ -114,6 +114,7 @@
 
 #include "arch/riscv/faults.hh"
 #include "arch/riscv/matrix.hh"
+#include "base/intmath.hh"
 #include "base/logging.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
@@ -228,14 +229,11 @@ DynInst::freezeMatrixConfig()
     if (!info.loadLike && !info.storeLike) {
         return;
     }
-    const auto raw = matrixState.config[info.rd & 7];
-    const unsigned type = raw & 0xff;
-    matrixState.lsuWidths = type == 4 ? 2 : type == 9 ? 1 : 0;
+    matrixState.lsuElemType = RiscvISA::matrixConfigElemType(
+        matrixState.config[info.rd & 7]);
+    const auto bytes = matrix::elemBytes(matrixState.lsuElemType);
+    matrixState.lsuWidths = bytes ? floorLog2(bytes) : 0;
     matrixState.lsuAccessSize = 1U << matrixState.lsuWidths;
-    matrixState.lsuElemKind = type == 4 ? RiscvISA::MatrixElemKind::Int32 :
-        type == 9 ? RiscvISA::MatrixElemKind::Fp16 :
-        (type == 2 || type == 3) ? RiscvISA::MatrixElemKind::Int8 :
-        RiscvISA::MatrixElemKind::None;
 }
 
 RegVal

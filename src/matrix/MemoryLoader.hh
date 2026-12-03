@@ -204,6 +204,9 @@ inline uint64_t
 timingStoreElementRaw(MatrixElemType elem_type, int64_t value)
 {
     switch (elem_type) {
+      case MatrixElemType::Fp8E4M3:
+      case MatrixElemType::Fp8E5M2:
+      case MatrixElemType::Uint8:
       case MatrixElemType::Int8:
         return static_cast<uint8_t>(value);
       case MatrixElemType::Int16:
@@ -211,10 +214,13 @@ timingStoreElementRaw(MatrixElemType elem_type, int64_t value)
       case MatrixElemType::Bf16:
         return static_cast<uint16_t>(value);
       case MatrixElemType::Int32:
+      case MatrixElemType::Fp32:
       case MatrixElemType::Tf32:
         return static_cast<uint32_t>(value);
       case MatrixElemType::Int64:
         return static_cast<uint64_t>(value);
+      case MatrixElemType::Invalid:
+        break;
     }
 
     return 0;

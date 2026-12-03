@@ -49,13 +49,6 @@ namespace gem5
 namespace matrix
 {
 
-struct MteTiming
-{
-    unsigned acceptedInputBeats = 0;
-    unsigned cdcWriteCycles = 0;
-    bool supported = false;
-};
-
 // Detailed CUTE active state: keep this header lean and direct.
 class DetailedCuteBackend
 {
@@ -279,9 +272,6 @@ class DetailedCuteBackend
     CuteCompletion executeLoadWrite(TaskSlot &task);
     CuteCompletion executeStoreWrite(const TaskSlot &task);
     CuteCompletion executeComputeWrite(ComputeTaskState &task);
-    MteTiming computeMteTiming(const AmuMmaDesc &desc) const;
-    unsigned computeExecuteLatency(const DecodedFifoEntry &entry) const;
-    bool computeDatatypeSupported(const AmuMmaDesc &desc) const;
     void finishTaskSlot(std::optional<TaskSlot> &slot);
     void beginComputeUnit(ComputeTaskState &task, ComputeUnitKind kind);
     void finishComputeTerminal(ComputeTaskState &task,

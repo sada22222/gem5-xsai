@@ -502,24 +502,6 @@ MlsReplayQueue::squash(ThreadID tid, InstSeqNum squash_seq)
     return canceled;
 }
 
-matrix::MatrixElemType
-toMatrixElemType(RiscvISA::MatrixElemKind elem_kind)
-{
-    switch (elem_kind) {
-      case RiscvISA::MatrixElemKind::Int8:
-        return matrix::MatrixElemType::Int8;
-      case RiscvISA::MatrixElemKind::Fp16:
-        return matrix::MatrixElemType::Fp16;
-      case RiscvISA::MatrixElemKind::Int32:
-        return matrix::MatrixElemType::Int32;
-      case RiscvISA::MatrixElemKind::None:
-        break;
-    }
-
-    panic("Unsupported matrix MLS element kind %#x",
-          static_cast<unsigned>(elem_kind));
-}
-
 RegVal
 trLimitForWidths(uint8_t widths)
 {
@@ -564,7 +546,7 @@ MlsUnit::matrixMemEarlyFault(
     };
 
     if (!RiscvISA::matrix_static_info::lsuEncodingLegal(
-            info, matrix.lsuWidths, matrix.lsuElemKind) ||
+            info, matrix.lsuWidths, matrix.lsuElemType) ||
         state.tile0 == 0 || state.tile1 == 0) {
         return illegal(matrixMemCheckName(info, matrix.lsuWidths));
     }
@@ -639,7 +621,7 @@ MlsUnit::prepareTranslation(const DynInstPtr &inst,
         desc.column = state.tile1;
         desc.transpose = info.lsuTranspose;
         desc.isB = info.lsuIsB;
-        desc.elemType = toMatrixElemType(matrix.lsuElemKind);
+        desc.elemType = matrix.lsuElemType;
         constexpr size_t line_size = matrix::timing_load_detail::CacheLineBytes;
         static_assert(4096 / line_size == 64);
         std::map<Addr, std::array<uint8_t, 64>> pages;
@@ -750,7 +732,7 @@ MlsUnit::issue(const DynInstPtr &inst)
         desc.row = state.tile0;
         desc.column = state.tile1;
         desc.widths = matrix.lsuWidths;
-        desc.elemType = toMatrixElemType(matrix.lsuElemKind);
+        desc.elemType = matrix.lsuElemType;
         inst->stageMatrixRequest(request);
     }
 

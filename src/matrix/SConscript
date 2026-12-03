@@ -5,7 +5,10 @@ Import('*')
 if not env['CONF']['GEM5_ENABLE_MATRIX']:
     Return()
 
+DebugFlag('MatrixCompute')
+
 Source('LocalMMUModel.cc')
 Source('CUTETOP.cc')
+Source('FloatMma.cc')
 Source('Scoreboard.cc')
 Source('MRegFile.cc')

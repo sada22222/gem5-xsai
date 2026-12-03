@@ -48,6 +48,7 @@
 #include <vector>
 
 #include "arch/riscv/insts/static_inst.hh"
+#include "base/intmath.hh"
 #include "base/trace.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst.hh"
@@ -58,6 +59,7 @@
 #include "matrix/MemoryLoader.hh"
 #include "sim/full_system.hh"
 #include "sim/sim_exit.hh"
+#include "xsai-difftest/mma_backend_cute_model.h"
 
 namespace gem5
 {
@@ -159,6 +161,47 @@ MatrixCpuState::~MatrixCpuState() = default;
 namespace
 {
 
+uint32_t
+referenceMmaElement(const matrix::AmuMmaDesc &mma, const uint8_t *a,
+                    const uint8_t *b, uint32_t acc)
+{
+    if (mma.isFp()) {
+        // Use the XSAI difftest oracle independently of the CUTE datapath.
+        using Format = cute_mma_model::FloatFormat;
+        Format format;
+        switch (mma.lhsElemType) {
+          case matrix::MatrixElemType::Fp8E5M2:
+            format = Format::Fp8E5M2;
+            break;
+          case matrix::MatrixElemType::Fp8E4M3:
+            format = Format::Fp8E4M3;
+            break;
+          case matrix::MatrixElemType::Bf16:
+            format = Format::Bf16;
+            break;
+          default:
+            panic("Unsupported floating-point MMA reference format");
+        }
+        constexpr unsigned beat_bytes = 32;
+        const unsigned elem_bytes = matrix::elemBytes(mma.lhsElemType);
+        const unsigned lanes = beat_bytes / elem_bytes;
+        for (unsigned k = 0; k < mma.mtilek; k += lanes) {
+            acc = cute_mma_model::reduce_fp32_chunk(
+                format, a + k * elem_bytes, b + k * elem_bytes, lanes,
+                beat_bytes, acc);
+        }
+    } else {
+        const bool signed_a = mma.lhsElemType == matrix::MatrixElemType::Int8;
+        const bool signed_b = mma.rhsElemType == matrix::MatrixElemType::Int8;
+        for (unsigned k = 0; k < mma.mtilek; ++k) {
+            const int lhs = signed_a && a[k] >= 128 ? int(a[k]) - 256 : a[k];
+            const int rhs = signed_b && b[k] >= 128 ? int(b[k]) - 256 : b[k];
+            acc += static_cast<uint32_t>(lhs * rhs);
+        }
+    }
+    return acc;
+}
+
 uint8_t
 matrixRegNumber(matrix::MatrixBankKind bank, uint8_t reg)
 {
@@ -166,6 +209,17 @@ matrixRegNumber(matrix::MatrixBankKind bank, uint8_t reg)
         return reg >= 4 ? reg : reg + 4;
     }
     return reg;
+}
+
+// AMU type encodes log2(element bytes) in bits 1:0. Bit 2 selects
+// signed INT8, E4M3 or BF16 in the corresponding width class.
+uint8_t
+amuMmaType(matrix::MatrixElemType type)
+{
+    using Type = matrix::MatrixElemType;
+    const bool alternate = type == Type::Int8 || type == Type::Fp8E4M3 ||
+                           type == Type::Bf16;
+    return (alternate << 2) | floorLog2(matrix::elemBytes(type));
 }
 
 void
@@ -186,10 +240,10 @@ toNemuAmuCtrl(const matrix::CuteRequest &request, NemuAmuCtrlEvent &event)
         event.mtilem = request.mma.mtilem;
         event.mtilen = request.mma.mtilen;
         event.mtilek = request.mma.mtilek;
-        event.types1 = request.mma.types1;
-        event.types2 = request.mma.types2;
-        event.typed = request.mma.typed;
-        event.isfp = request.mma.isFp;
+        event.types1 = amuMmaType(request.mma.lhsElemType);
+        event.types2 = amuMmaType(request.mma.rhsElemType);
+        event.typed = amuMmaType(request.mma.dstElemType);
+        event.isfp = request.mma.isFp();
         break;
       case matrix::CuteRequestKind::Lsu:
         event.op = 1;
@@ -728,17 +782,9 @@ CPU::checkMatrixResults()
                         uint32_t expected, actual;
                         const auto offset = row * size_t(512) + col * 4;
                         std::memcpy(&expected, c.data() + offset, 4);
-                        for (unsigned k = 0; k < event.mtilek; ++k) {
-                            // Independent scalar oracle using NEMU's N x K B
-                            // view; it shares no GEM5 arithmetic helpers.
-                            const unsigned av = a.at(row * 64 + k);
-                            const unsigned bv = b.at(col * 64 + k);
-                            const int lhs = event.types1 & 4 && av >= 128 ?
-                                int(av) - 256 : int(av);
-                            const int rhs = event.types2 & 4 && bv >= 128 ?
-                                int(bv) - 256 : int(bv);
-                            expected += static_cast<uint32_t>(lhs * rhs);
-                        }
+                        expected = referenceMmaElement(request.mma,
+                            a.data() + row * 64, b.data() + col * 64,
+                            expected);
                         std::memcpy(&actual, bytes.data() + offset, 4);
                         panic_if(actual != expected,
                                  "Matrix MMA mismatch [tid:%u] [sn:%llu] "

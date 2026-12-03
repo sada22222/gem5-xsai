@@ -93,7 +93,7 @@ struct MatrixDynInstState
     std::array<RegVal, 8> config = {};
     InstInfo matrixInst;
     uint8_t lsuWidths = 0;
-    RiscvISA::MatrixElemKind lsuElemKind = RiscvISA::MatrixElemKind::None;
+    matrix::MatrixElemType lsuElemType = matrix::MatrixElemType::Invalid;
     uint8_t lsuAccessSize = 0;
     std::optional<matrix::CuteRequest> request;
     std::optional<unsigned> mlsqSlot;

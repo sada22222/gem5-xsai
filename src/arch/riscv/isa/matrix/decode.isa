@@ -61,26 +61,19 @@
                             "mmacc parameter check failed", machInst);
                     }
                     auto request = matrix::CuteRequest::makeMma(
-                        0, RD & 7, RS1 & 7, RS2 & 7, mtilem, mtilen, mtilek);
+                        0, RD, RS1, RS2, mtilem, mtilen, mtilek,
+                        matrixConfigElemType(xc->readMatrixConfig(RS1)),
+                        matrixConfigElemType(xc->readMatrixConfig(RS2)),
+                        matrixConfigElemType(xc->readMatrixConfig(RD)));
                     auto &mma = request.mma;
-                    mma.rm = xc->readMiscReg(MISCREG_XMXRM);
-                    const auto lhs_config = xc->readMatrixConfig(RS1);
-                    const auto rhs_config = xc->readMatrixConfig(RS2);
-                    const auto dst_config = xc->readMatrixConfig(RD);
-                    if (((lhs_config & 0xff) != 2 &&
-                         (lhs_config & 0xff) != 3) ||
-                        ((rhs_config & 0xff) != 2 &&
-                         (rhs_config & 0xff) != 3) ||
-                        (dst_config & 0xff) != 4) {
+                    if (!matrix::supportedMmaTypes(mma) ||
+                        mtilek * matrix::elemBytes(mma.lhsElemType) >
+                            RiscvISA::MatrixTrLenE8Max) {
                         return std::make_shared<IllegalInstFault>(
-                            "unsupported matrix MMA types", machInst);
+                            "unsupported matrix MMA types or K", machInst);
                     }
-                    mma.types1 = (lhs_config & 0xf) == 2 ? 4 : 0;
-                    mma.types2 = (rhs_config & 0xf) == 2 ? 4 : 0;
-                    mma.typed = 2;
-                    mma.lhsElemType = matrix::MatrixElemType::Int8;
-                    mma.rhsElemType = matrix::MatrixElemType::Int8;
-                    mma.dstElemType = matrix::MatrixElemType::Int32;
+                    mma.rm = xc->readMiscReg(mma.isFp() ?
+                        MISCREG_XMFRM : MISCREG_XMXRM);
                     mma.sat = xc->readMiscReg(MISCREG_XMSATEN);
                     xc->stageMatrixRequest(request);
                 }}, MatrixMmaOp);
