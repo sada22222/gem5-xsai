@@ -213,6 +213,8 @@ class BaseO3CPU(BaseCPU):
         "Require load-linked requests to install a real cache reservation")
     dataFenceSquashAfter = Param.Bool(False,
         "Squash younger instructions after architectural data-fence retirement")
+    dataFenceWaitAtExecute = Param.Bool(False,
+        "Complete ordinary data fences after registered store-drain feedback")
     enableVectorVlsuFrontend = Param.Bool(False,
         "Enable shared first-admission VLSU lanes and bounded split staging")
     vectorVlsuIssueWidth = Param.Unsigned(2,

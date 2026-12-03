@@ -130,6 +130,7 @@ IEW::IEW(CPU *_cpu, const BaseO3CPUParams &params)
       vectorMergeBufferWidth(params.vectorMergeBufferWidth),
       vectorMergeBuffer(vectorMergeBufferEntries,
                         vectorMergeBufferOldestReserve),
+      dataFenceWaitAtExecute(params.dataFenceWaitAtExecute),
       smtLQBorrowDonorHoldCycles(params.smtLQBorrowDonorHoldCycles),
       smtSQBorrowDonorHoldCycles(params.smtSQBorrowDonorHoldCycles),
       lsqBorrowDonorSkipRenameGate(params.lsqBorrowDonorSkipRenameGate),
@@ -920,6 +921,8 @@ IEW::notifyValueMispredicted(const DynInstPtr &inst)
     valuePred->valueMispredicted(misp_info, inst->vpRecord.get());
 }
 
+IEW::FenceDrain::~FenceDrain() = default;
+
 bool
 IEW::isDrained() const
 {
@@ -945,7 +948,7 @@ IEW::isDrained() const
     }
 
     for (int i=0;i<numThreads;i++) {
-        if (!fixedbuffer[i].empty()) {
+        if (pendingFences[i].inst || !fixedbuffer[i].empty()) {
             DPRINTF(Drain, "%i: Insts not empty.\n", i);
             drained = false;
             break;
@@ -990,6 +993,7 @@ IEW::takeOverFrom()
         scheduler->clearVectorVlsuFront(tid);
     vectorMergeBuffer.clear();
     vectorMergePending.fill(0);
+    pendingFences = {};
     vectorMergeStartTicks.clear();
 
     startupStage();
@@ -1040,6 +1044,9 @@ IEW::squash(ThreadID tid)
     // Tell the LDSTQ to start squashing.
     ldstQueue.squash(fromCommit->commitInfo[tid].doneSeqNum, tid);
     squashDelayedVectorMemCompletions(tid);
+    if (pendingFences[tid].inst && pendingFences[tid].inst->seqNum >
+            fromCommit->commitInfo[tid].doneSeqNum)
+        pendingFences[tid] = {};
     squashVectorMerge(tid, fromCommit->commitInfo[tid].doneSeqNum);
 #if GEM5_ENABLE_MATRIX
     if (matrixMem) {
@@ -1315,6 +1322,14 @@ IEW::cacheUnblocked()
 void
 IEW::readyToFinish(const DynInstPtr& inst)
 {
+    if (waitsForFenceDrain(inst) && !inst->isSquashed() &&
+        inst->getFault() == NoFault) {
+        auto &fence = pendingFences[inst->threadNumber];
+        assert(!fence.inst);
+        fence.inst = inst;
+        recordThreadWork(inst->threadNumber);
+        return;
+    }
     if (vectorMergeBufferEntries && isVectorMemCompletionDelayInst(inst)) {
         if (!inst->isSquashed() && inst->isExecuted() &&
             inst->getFault() == NoFault) {
@@ -1344,6 +1359,14 @@ IEW::readyToFinish(const DynInstPtr& inst)
     }
 
     enqueueResultWriteback(inst);
+}
+
+bool
+IEW::waitsForFenceDrain(const DynInstPtr &inst) const
+{
+    return dataFenceWaitAtExecute && !inst->isMicroop() &&
+        inst->isReadBarrier() && inst->isWriteBarrier() &&
+        inst->staticInst->getName() == "fence";
 }
 
 bool
@@ -1954,7 +1977,7 @@ IEW::threadHasStageWork(ThreadID tid)
     if (!fixedbuffer[tid].empty() || scheduler->getIQInsts(tid) != 0 ||
         ldstQueue.getCount(tid) != 0 ||
         delayedVectorMemCompletionCount[tid] != 0 ||
-        vectorMergePending[tid] != 0) {
+        vectorMergePending[tid] != 0 || pendingFences[tid].inst) {
         return true;
     }
 
@@ -3242,6 +3265,25 @@ IEW::tick()
         instQueue.scheduleReadyInsts();
 
         executeInsts();
+
+        if (dataFenceWaitAtExecute) {
+            for (ThreadID tid : *activeThreads) {
+                auto &fence = pendingFences[tid];
+                if (!fence.inst)
+                    continue;
+                if (fence.inst->isSquashed()) {
+                    fence = {};
+                } else if (!fence.feedbackReady) {
+                    if (flushStores(tid, fence.inst->seqNum)) {
+                        // SBuffer empty, MemBlock feedback, then FENCE output.
+                        fence.feedbackReady = cpu->clockEdge(Cycles(3));
+                    }
+                } else if (curTick() >= fence.feedbackReady) {
+                    enqueueResultWriteback(fence.inst);
+                    fence = {};
+                }
+            }
+        }
 
         if (scheduler->fpSpecWakeupEnabled()) {
             scheduler->fpCheckDeadlines();

@@ -272,6 +272,7 @@ class IEW
      * the store queue or the store buffer to write back to.
      */
     bool flushStores(ThreadID tid) { return ldstQueue.flushStores(tid); }
+    bool waitsForFenceDrain(const DynInstPtr &inst) const;
     bool flushStores(ThreadID tid, InstSeqNum seq_num)
     {
         return ldstQueue.flushStores(tid, seq_num);
@@ -597,6 +598,13 @@ class IEW
     const unsigned vectorMergeBufferWidth;
     VectorMergeQueue<DynInstPtr> vectorMergeBuffer;
     std::array<unsigned, MaxThreads> vectorMergePending{};
+    const bool dataFenceWaitAtExecute;
+    struct FenceDrain {
+        DynInstPtr inst;
+        Tick feedbackReady = 0;
+        ~FenceDrain();
+    };
+    std::array<FenceDrain, MaxThreads> pendingFences;
     std::unordered_map<InstSeqNum, Tick> vectorMergeStartTicks;
 
     /** Cycles an LSQ borrowing donor marking is held after its trigger

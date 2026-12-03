@@ -2194,7 +2194,8 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num,
             head_inst->isMemRef() || head_inst->isReturn() ||
             (is_ordering_barrier && !is_amo_fence_microop);
         const bool stores_drained =
-            !needs_store_drain || iewStage->flushStores(tid, head_inst->seqNum);
+            !needs_store_drain || iewStage->waitsForFenceDrain(head_inst) ||
+            iewStage->flushStores(tid, head_inst->seqNum);
         if (needs_store_drain && (inst_num > 0 || !stores_drained)) {
             DPRINTF(Commit,
                     "[tid:%i] [sn:%llu] "
